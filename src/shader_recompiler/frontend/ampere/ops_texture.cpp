@@ -537,7 +537,7 @@ void Visitor::SUST() {
     const Dimension dim = ImageDimensionOf(Take(61, 3));
     Require(dim.coordinates != 0, "native surface dimension");
     const u32 mask = Take(72, 4);
-    Ignore(76, 4); // memory ordering
+    Ignore(76, 5); // memory ordering and scope (bit 80: .STRONG.SYS with 4, see SULD)
     Ignore(84, 3); // cache eviction priority
     Require(mask == 1 || mask == 3 || mask == 7 || mask == 15, "native surface channel mask");
     UseDescriptorBuffer(cbuf_index);
@@ -604,7 +604,7 @@ void Visitor::SUST_D() {
     Require(dim.coordinates != 0, "native surface dimension");
     const bool byte_address = Take(72, 1) != 0;
     const u32 size = Take(73, 3);
-    Ignore(76, 4); // memory ordering
+    Ignore(76, 5); // memory ordering and scope (bit 80: .STRONG.SYS with 4, see SULD)
     Ignore(84, 3); // cache eviction priority
     // Only the 32-bit form is seen (all 72 uses in the DLSS library): the others are not tested and
     // the signed narrow ones would need a signed sampled type.
@@ -676,7 +676,9 @@ void Visitor::SULD() {
     const Dimension dim = ImageDimensionOf(Take(61, 3));
     Require(dim.coordinates != 0, "native surface dimension");
     const u32 mask = Take(72, 4);
-    Ignore(76, 4); // memory ordering
+    // Bits 76..80: memory ordering and scope (nvdisasm: 4 with bit 80 is .STRONG.SYS, without it .CONSTANT.CTA;
+    // XC:DE's SULD.P.2D.STRONG.SYS.R.IGN). The passes that write the image are ordered by the replay's barriers.
+    Ignore(76, 5);
     Require(Take(81, 3) == 7, "native sparse surface residency");
     Ignore(84, 3);
     Require(mask != 0, "native empty surface channel mask");
