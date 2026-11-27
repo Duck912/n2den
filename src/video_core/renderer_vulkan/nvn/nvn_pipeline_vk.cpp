@@ -583,7 +583,10 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::AssembleCompute(
                 .basePipelineHandle = VK_NULL_HANDLE,
                 .basePipelineIndex = 0,
             },
-            *vk_cache);
+            // The precompile's pipelines stay out of the app's pipeline cache: the driver's own disk cache keeps them
+            // (that is what makes the next boot fast), while adding them here held ~600 MB more in the process and
+            // copied it twice at each write (Kirby: a 16 GB commit limit reached in play).
+            t_precompile_thread ? VkPipelineCache{VK_NULL_HANDLE} : *vk_cache);
         pipeline->layout = std::move(layout.layout);
         pipeline->set_layout = std::move(layout.set_layout);
         pipeline->push_descriptors = layout.push_descriptors;

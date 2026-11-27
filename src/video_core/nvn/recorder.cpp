@@ -1753,9 +1753,17 @@ bool ReadControlSection(Recorder::Impl& impl, u64 va, ControlSection& out) {
         out.stage = stage < PROGRAM_STAGES ? stage : -1;
         // [UNVERIFIED] full length of an NVN2 control section: 0x100 covers the compute c0 fields
         // (+0xa9..+0xba); fall back to the 0x58-byte header.
+        // Only past the header when those bytes exist: Kirby Air Riders has control sections 0xe0 bytes before the end of
+        // a mapping, and a recomp's memory faults on the read instead of failing it.
         out.bytes.resize(0x100);
-        if (!impl.memory.Read(va, out.bytes.data(), out.bytes.size())) {
-            out.bytes.assign(header, header + sizeof(header));
+        if (!impl.memory.Readable(va, out.bytes.size()) ||
+            !impl.memory.Read(va, out.bytes.data(), out.bytes.size())) {
+            // What the header's page holds of it (the rest zero), else the header alone.
+            const size_t in_page = std::min<size_t>(out.bytes.size(), 0x1000 - (va & 0xfff));
+            std::fill(out.bytes.begin(), out.bytes.end(), u8{0});
+            if (in_page <= sizeof(header) || !impl.memory.Read(va, out.bytes.data(), in_page)) {
+                out.bytes.assign(header, header + sizeof(header));
+            }
         }
         return true;
     }

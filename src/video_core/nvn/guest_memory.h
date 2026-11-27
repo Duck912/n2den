@@ -167,6 +167,14 @@ public:
     virtual void EndImportGate(u64 token) {
         static_cast<void>(token);
     }
+
+    /// Whether `size` bytes at guest `va` can be read without faulting. For a speculative read past what is known to be
+    /// there (an unverified section length): a backend whose Read checks the mapping itself keeps the default.
+    virtual bool Readable(u64 va, size_t size) {
+        static_cast<void>(va);
+        static_cast<void>(size);
+        return true;
+    }
 };
 
 /// Kinds of guest NVN objects that carry a GuestTag.

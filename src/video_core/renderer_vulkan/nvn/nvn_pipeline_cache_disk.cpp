@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 
 #include <fmt/format.h>
@@ -987,6 +988,82 @@ void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
                 waiting_by_stage[hash].push_back(id);
                 missing_stages.insert(hash);
             }
+        }
+    }
+    // EDEN_NX2_NVN_PRECOMPILE=1: every compute program of the shader store the list does not cover (programs a title created
+    // but never dispatched in an earlier session, i.e. mostly scenes not reached yet) is compiled here, before the first frame,
+    // and the pipeline discarded: the driver's own shader cache keeps the result, so the build at its first dispatch is a
+    // cache hit (milliseconds) instead of a 100-600 ms compile that stalls the frame (Kirby Air Riders: hundreds per scene).
+    // Discarding keeps the memory of lazy pipelines (~1 MiB of driver memory per kept pipeline). The first session with a
+    // given driver cache pays the compiles once, here; later boots take seconds.
+    static const bool precompile = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_PRECOMPILE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (precompile && can_build) {
+        std::vector<std::pair<u64, SharedProgram>> todo;
+        for (const auto& [hash, record] : store_index) {
+            if (listed_stage_hashes.contains(hash)) {
+                continue;
+            }
+            SharedProgram program = from_store(hash);
+            if (!program) {
+                continue;
+            }
+            std::string error;
+            const auto control = VC::ParseControl(program->control, error);
+            if (!control || !control->has_compute_counts) {
+                continue;
+            }
+            todo.emplace_back(hash, std::move(program));
+        }
+        const auto start = std::chrono::steady_clock::now();
+        auto left = std::make_shared<std::atomic<u64>>(todo.size());
+        auto done_mutex = std::make_shared<std::mutex>();
+        auto done_cv = std::make_shared<std::condition_variable>();
+        preload_total += todo.size();
+        // Shown on the loading screen (the embedder's splash): when no preload is reporting, this precompile reports itself.
+        const bool own_report = options.load_progress != nullptr && !preload_reporting.exchange(true);
+        // Its own pool, every hardware thread but two: nothing else runs before the first frame (the shared preload pool has
+        // half of them: ~11 programs/s, 7 minutes for Kirby's ~4700 on the first boot).
+        const size_t pool_threads = static_cast<size_t>(
+            (std::max<s64>)(2, static_cast<s64>(std::thread::hardware_concurrency()) - 2));
+        Common::ThreadWorker pool(pool_threads, "NvnPrecompile");
+        LOG_INFO(Render_Vulkan, "[nvn] precompile: {} compute programs of the shader store before the first frame on {} "
+                 "threads (EDEN_NX2_NVN_PRECOMPILE=1)", todo.size(), pool_threads);
+        for (auto& [hash, program] : todo) {
+            pool.QueueWork([this, hash = hash, program = program, left, done_mutex, done_cv] {
+                t_precompile_thread = true;
+                if (!stopping.load()) {
+                    ComputeKey key;
+                    key.try_switch_hash = TrySwitchesHash();
+                    key.hash = hash;
+                    ComputeRequest request;
+                    request.program = StageProgram{hash, &program->control, &program->code};
+                    try {
+                        (void)CompileCompute(request, key, false, true);
+                    } catch (...) {
+                        ++stat_failures;
+                    }
+                    std::scoped_lock lock{pipeline_mutex};
+                    compute.erase(key); // the driver cache keeps it; a dispatch rebuilds it cheaply
+                }
+                NotePreloadStep();
+                if (left->fetch_sub(1) == 1) {
+                    std::scoped_lock lock{*done_mutex};
+                    done_cv->notify_all();
+                }
+            });
+        }
+        std::unique_lock done_lock{*done_mutex};
+        while (!done_cv->wait_for(done_lock, std::chrono::seconds(2),
+                                  [&] { return left->load() == 0 || stopping.load(); })) {
+            LOG_INFO(Render_Vulkan, "[nvn] precompile: {} / {} compute programs", todo.size() - left->load(), todo.size());
+        }
+        LOG_INFO(Render_Vulkan, "[nvn] precompile: {} compute programs in {} ms", todo.size(),
+                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+        if (own_report && preload_reporting.exchange(false)) {
+            options.load_progress->Report(VideoCore::LoadCallbackStage::Complete, 0, 0);
         }
     }
     list_ready = true;

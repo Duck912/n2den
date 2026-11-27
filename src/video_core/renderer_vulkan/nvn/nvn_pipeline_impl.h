@@ -159,6 +159,9 @@ struct GraphicsKeyEqual {
     }
 };
 
+/// True on the precompile's threads (EDEN_NX2_NVN_PRECOMPILE): their compute pipelines skip the app's VkPipelineCache.
+inline thread_local bool t_precompile_thread = false;
+
 struct ComputeKey {
     u64 hash{};
     u64 try_switch_hash{};
