@@ -1040,10 +1040,19 @@ void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
                     key.hash = hash;
                     ComputeRequest request;
                     request.program = StageProgram{hash, &program->control, &program->code};
+                    std::shared_ptr<ComputePipeline> built;
                     try {
-                        (void)CompileCompute(request, key, false, true);
+                        built = CompileCompute(request, key, false, true);
                     } catch (...) {
                         ++stat_failures;
+                    }
+                    if (built) {
+                        // Built as a creation-time pipeline, which parks its translated stage until a first dispatch
+                        // records it: this one is dropped now, so its parked entry goes too (it held the SPIR-V of
+                        // every precompiled program, and a later pipeline at the same address would take its record).
+                        std::scoped_lock lock{unrecorded_mutex};
+                        unrecorded_compute.erase(built.get());
+                        unrecorded_count.store(unrecorded_compute.size(), std::memory_order_release);
                     }
                     std::scoped_lock lock{pipeline_mutex};
                     compute.erase(key); // the driver cache keeps it; a dispatch rebuilds it cheaply
