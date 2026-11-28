@@ -391,6 +391,7 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
                     const auto upscaled = impl.upscaled_stage;
                     const char* stage_name =
                         upscaled == VideoCore::GameFrameSize::Stage::Fsr1   ? "fsr1"
+                        : upscaled == VideoCore::GameFrameSize::Stage::Fsr3 ? "fsr3"
                         : upscaled == VideoCore::GameFrameSize::Stage::Dlaa ? "dlaa"
                                                                             : "copy";
                     if (count % 600 == 0) {

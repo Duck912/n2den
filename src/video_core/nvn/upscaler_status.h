@@ -23,6 +23,7 @@ enum class Stage : u8 {
     DlssPerformance,
     DlssUltraPerformance,
     GameNetwork, ///< the game's own upscaling network ran as shipped
+    Fsr3,        ///< AMD FSR 3.1 (nvn_fsr3.h)
 };
 
 /// Which upscale wrote: a replaced upscaling network (NDSR, the sink's stand-in) or the game's own

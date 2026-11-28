@@ -665,6 +665,8 @@ target_sources(video_core PRIVATE
     renderer_vulkan/nvn/nvn_diag_textures.h
     renderer_vulkan/nvn/nvn_dlss.cpp
     renderer_vulkan/nvn/nvn_dlss.h
+    renderer_vulkan/nvn/nvn_fsr3.cpp
+    renderer_vulkan/nvn/nvn_fsr3.h
     renderer_vulkan/nvn/nvn_draw.cpp
     renderer_vulkan/nvn/nvn_draw.h
     renderer_vulkan/nvn/nvn_draw_clear.cpp

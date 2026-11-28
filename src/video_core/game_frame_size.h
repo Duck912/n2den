@@ -14,6 +14,7 @@ enum class Stage : std::uint32_t {
     Dlaa,
     Fsr1,
     Bilinear,
+    Fsr3,
 };
 
 /// The sizes the NVN HLE path sees a game render and present at, for the frontend's status bar.

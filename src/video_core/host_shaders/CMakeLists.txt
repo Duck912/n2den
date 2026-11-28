@@ -235,8 +235,10 @@ set(FSR3_FLAGS
     -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=1
     -DFFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS=1
     -DFFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS=0
-    -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=1
 )
+# Each pass twice: reversed depth (the emulated path's game DLSS inputs; the names without a
+# suffix) and forward depth ("_zfwd": NVN's default 0 near .. 1 far, nvn_fsr3.cpp).
+set(FSR3_DEPTH_MODES "|1" "_zfwd|0")
 set(FSR3_VARIANTS
     "prepare_inputs|prepare_inputs|none"
     "luma_pyramid|luma_pyramid|none"
@@ -251,9 +253,14 @@ set(FSR3_VARIANTS
     "rcas|rcas|none"
 )
 
+foreach(DEPTH_MODE IN ITEMS ${FSR3_DEPTH_MODES})
+string(REPLACE "|" ";" DEPTH_PARTS "${DEPTH_MODE}")
+list(GET DEPTH_PARTS 0 FSR3_DEPTH_SUFFIX)
+list(GET DEPTH_PARTS 1 FSR3_DEPTH_INVERTED)
 foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
     string(REPLACE "|" ";" VARIANT_PARTS "${VARIANT}")
     list(GET VARIANT_PARTS 0 FSR3_NAME)
+    set(FSR3_NAME ${FSR3_NAME}${FSR3_DEPTH_SUFFIX})
     list(GET VARIANT_PARTS 1 FSR3_PASS)
     list(GET VARIANT_PARTS 2 FSR3_DEFINE)
     if (FSR3_DEFINE STREQUAL "none")
@@ -262,6 +269,7 @@ foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
     if (NOT FSR3_DEFINE MATCHES "APPLY_SHARPENING")
         list(APPEND FSR3_DEFINE -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=0)
     endif()
+    list(APPEND FSR3_DEFINE -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=${FSR3_DEPTH_INVERTED})
     set(FSR3_SOURCE ${FSR3_PASS_DIR}/ffx_fsr3upscaler_${FSR3_PASS}_pass.glsl)
     string(TOUPPER fsr3_upscaler_${FSR3_NAME}_comp_spv FSR3_VARIABLE_NAME)
     set(FSR3_HEADER_FILE ${SHADER_DIR}/fsr3_upscaler_${FSR3_NAME}_comp_spv.h)
@@ -279,6 +287,7 @@ foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
             ${FSR3_GPU_FILES}
     )
     set(SHADER_HEADERS ${SHADER_HEADERS} ${FSR3_HEADER_FILE})
+endforeach()
 endforeach()
 
 foreach(FILEPATH IN ITEMS ${FIDELITYFX_FILES})

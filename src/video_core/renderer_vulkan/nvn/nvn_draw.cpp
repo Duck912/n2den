@@ -7,6 +7,8 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
+#include <string>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -2514,7 +2516,125 @@ void DrawContext::ApplyDynamicState(const GraphicsPipeline& active) {
     dynamic_dirty = 0;
 }
 
+void DrawContext::TemporalCensus(bool mesh) {
+    static const int every = [] {
+        const char* const value = std::getenv("EDEN_NVN_TEMPORAL_CENSUS");
+        return value != nullptr && value[0] != '\0' ? std::atoi(value) : 0;
+    }();
+    const u64 present = impl.presents_recorded;
+    if (every <= 0 || present < 2 || present % static_cast<u64>(every) > 1) {
+        return;
+    }
+    static std::mutex mutex;
+    static u64 census_present = ~u64{0};
+    static u64 pass_key = ~u64{0};
+    static u32 lines = 0;
+    static u32 pass_draws = 0;
+    const std::scoped_lock lock{mutex};
+    if (present != census_present) {
+        census_present = present;
+        pass_key = ~u64{0};
+        lines = 0;
+        LOG_INFO(Render_Vulkan, "[nvn] census: present {}", present);
+    }
+    if (lines >= 420) {
+        return;
+    }
+    const Texture* const depth = depth_target.texture.get();
+    const Texture* const colour = color_targets[0].texture.get();
+    const u64 key = (depth != nullptr ? depth->serial * 0x9e3779b97f4a7c15ull : 0) ^
+                    (colour != nullptr ? colour->serial : 0);
+    if (key != pass_key) {
+        pass_key = key;
+        pass_draws = 0;
+        ++lines;
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] census: pass depth {:#x} {}x{} fmt {} | colour0 {:#x} {}x{} fmt {} | host "
+                 "extent {}x{}",
+                 depth != nullptr ? depth->serial : 0, depth != nullptr ? depth->desc.width : 0,
+                 depth != nullptr ? depth->desc.height : 0,
+                 depth != nullptr ? static_cast<u32>(depth->host.format) : 0,
+                 colour != nullptr ? colour->serial : 0, colour != nullptr ? colour->desc.width : 0,
+                 colour != nullptr ? colour->desc.height : 0,
+                 colour != nullptr ? static_cast<u32>(colour->host.format) : 0, host_extent.width,
+                 host_extent.height);
+    }
+    ++pass_draws;
+    const bool depth_test = VC::DepthStencilState::DepthTestEnable(fixed.depth_stencil) != 0;
+    const bool depth_write = VC::DepthStencilState::DepthWriteEnable(fixed.depth_stencil) != 0;
+    if (pass_draws > 2 && !(pass_draws == 40 || pass_draws == 400)) {
+        return;
+    }
+    const u32 stage = mesh ? STAGE_MESH : 0u;
+    std::string text = fmt::format("draw {} test {} write {} {}:", pass_draws, depth_test,
+                                   depth_write, mesh ? "mesh" : "vertex");
+    const auto as_float = [](u32 bits) {
+        f32 value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    };
+    for (u32 slot = 0; slot < 16; ++slot) {
+        const BufferBinding& binding = stages[stage].uniform[slot];
+        if (binding.address == 0 || binding.size == 0) {
+            continue;
+        }
+        text += fmt::format(" [u{} {:#x} size {:#x}", slot, binding.address, binding.size);
+        const u32 words = static_cast<u32>((std::min<u64>)(binding.size, 0x800) / 4);
+        std::vector<f32> data(words);
+        bool readable = true;
+        for (u32 i = 0; i < words; ++i) {
+            const std::optional<u32> word = ReadUniformWord(stage, slot, i * 4);
+            if (!word) {
+                readable = false;
+                break;
+            }
+            data[i] = as_float(*word);
+        }
+        if (!readable) {
+            text += " unreadable]";
+            continue;
+        }
+        u32 hits = 0;
+        for (u32 base = 0; base + 16 <= words && hits < 6; ++base) {
+            const f32* const m = data.data() + base;
+            const auto unit = [](f32 v) { return v == 1.0f || v == -1.0f; };
+            // A perspective projection: row major (w row last) or column major.
+            const bool row_major = m[12] == 0.0f && m[13] == 0.0f && unit(m[14]) && m[15] == 0.0f &&
+                                   m[1] == 0.0f && m[4] == 0.0f && m[0] != 0.0f && m[5] != 0.0f &&
+                                   m[3] == 0.0f && m[7] == 0.0f;
+            const bool column_major = m[3] == 0.0f && m[7] == 0.0f && unit(m[11]) &&
+                                      m[15] == 0.0f && m[1] == 0.0f && m[4] == 0.0f &&
+                                      m[0] != 0.0f && m[5] != 0.0f && m[12] == 0.0f &&
+                                      m[13] == 0.0f;
+            if (row_major || column_major) {
+                ++hits;
+                text += fmt::format(" P@{:#x}({} {:.3f} {:.3f} z {:.4f} {:.4f})", base * 4,
+                                    row_major ? "row" : "col", m[0], m[5], m[10],
+                                    row_major ? m[11] : m[14]);
+            }
+        }
+        text += "]";
+    }
+    ++lines;
+    LOG_INFO(Render_Vulkan, "[nvn] census: {}", text);
+    // The first depth-writing draw of a large pass: its whole uniform binding 0, as floats.
+    if (pass_draws == 1 && depth_test && depth_write && host_extent.width >= 1280) {
+        const BufferBinding& binding = stages[stage].uniform[0];
+        const u32 words = static_cast<u32>((std::min<u64>)(binding.size, 0x300) / 4);
+        for (u32 row = 0; row * 4 < words; ++row) {
+            std::string floats;
+            for (u32 i = row * 4; i < (std::min)(row * 4 + 4, words); ++i) {
+                const std::optional<u32> word = ReadUniformWord(stage, 0, i * 4);
+                floats += word ? fmt::format(" {:>14.6f}", as_float(*word)) : " ?";
+            }
+            LOG_INFO(Render_Vulkan, "[nvn] census: u0+{:#05x}:{}", row * 16, floats);
+        }
+        lines += words / 4;
+    }
+}
+
 void DrawContext::TemporalBeforeDraw(bool mesh) {
+    TemporalCensus(mesh);
     // The scene's draws (see nvn_temporal.h): depth-tested draws
     // of a pass whose depth attachment is the scene depth of the replaced network DLSS evaluated
     // last (in this present or the one before; scene frames are counted by evaluations). Of those,
@@ -2536,6 +2656,10 @@ void DrawContext::TemporalBeforeDraw(bool mesh) {
     bool jitter = false;
     std::array<f32, 2> offset{};
     const bool depth_test = VC::DepthStencilState::DepthTestEnable(fixed.depth_stencil) != 0;
+    if (depth_test && depth_target.texture != nullptr &&
+        VC::DepthStencilState::DepthWriteEnable(fixed.depth_stencil) != 0) {
+        ++impl.depth_write_draws[depth_target.texture->serial];
+    }
     const u32 stage = mesh ? STAGE_MESH : 0u; // 0: the vertex stage
     const u64 camera_binding =
         depth_test && !stages[stage].uniform.empty() ? stages[stage].uniform[0].address : 0;

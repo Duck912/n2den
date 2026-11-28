@@ -63,6 +63,7 @@ namespace Vulkan::Nvn {
 [[nodiscard]] bool RescaleOutputEnabled();
 
 class SinkDlss;
+class SinkFsr3;
 class SinkTemporal;
 
 inline constexpr u32 BIND_STAGES = 8;
@@ -730,6 +731,12 @@ private:
     /// shared by its queues), taken at the first evaluation; `sink_dlss_refused` once it failed.
     std::shared_ptr<SinkDlss> sink_dlss;
     bool sink_dlss_refused{false};
+    /// AMD FSR 3.1 (nvn_fsr3.h), DLSS's stand-in: the chosen upscaler (nvn_upscaler = Fsr3) or
+    /// the fallback when DLSS cannot run. `last_temporal_fsr3`: the last EvaluateDlss that
+    /// returned true ran it.
+    std::shared_ptr<SinkFsr3> sink_fsr3;
+    bool sink_fsr3_refused{false};
+    bool last_temporal_fsr3{false};
     /// EDEN_NVN_DLSS_TEMPORAL=1 (nvn_temporal.h): the context's temporal inputs (null when off;
     /// `temporal_on` is the one per-draw test when off). `temporal_scene_pass`: the bound depth is
     /// the scene's, decided once per present and target change; `temporal_jitter_applied` /
@@ -750,6 +757,10 @@ private:
     std::array<f32, 2> temporal_offset{};
     /// Before a draw's dynamic state: the scene-pass test, the jitter and the camera capture.
     void TemporalBeforeDraw(bool mesh);
+    /// EDEN_NVN_TEMPORAL_CENSUS=<n>: every n-th present, logs that present's passes (targets),
+    /// their first draws' depth state and vertex uniform bindings, and the offsets in them that
+    /// look like a projection matrix: what a new game's camera block search starts from.
+    void TemporalCensus(bool mesh);
     /// The compute driver bank (c0) of the current compute bindings, DRIVER_BANK_SIZE bytes.
     void FillComputeBank(const VC::ComputeDriverLayout& layout, u8* out) const;
 

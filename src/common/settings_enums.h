@@ -180,8 +180,10 @@ ENUM(FrameGenType, Lsfg, Fsr3);
 // NVN-HLE: what writes the output of a game's own upscaling network (nvn_upscaler). Auto is the
 // long-standing behaviour: AMD FSR 1 replaces a network that enlarges the picture, a network that
 // keeps its size runs as the game ships it. Dlss: NVIDIA DLSS (DLAA at the same size) replaces
-// both; Fsr1 and Copy replace both with FSR 1 or a plain copy / bilinear blit.
-ENUM(NvnUpscaler, Auto, Dlss, Fsr1, Copy);
+// both; Fsr1 and Copy replace both with FSR 1 or a plain copy / bilinear blit. Fsr3: AMD FSR 3.1
+// replaces both, and the game's own DLSS calls, with the inputs DLSS would get (any GPU; the
+// stand-in where DLSS cannot run). New values go at the end: saved values keep their meaning.
+ENUM(NvnUpscaler, Auto, Dlss, Fsr1, Copy, Fsr3);
 // NVN-HLE with nvn_upscaler = Dlss: the share of the output the 3D scene is drawn at
 // (nvn_dlss_quality), for the games file_sys/nvn_dlss_scale.h knows. Native is the game's own
 // choice (DLAA when it draws at the output size); the others are DLSS's modes: Quality 66.7%,

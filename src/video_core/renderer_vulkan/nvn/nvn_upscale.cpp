@@ -31,6 +31,7 @@
 #include "common/settings.h"
 #include "video_core/nvn/upscaler_status.h"
 #include "video_core/renderer_vulkan/nvn/nvn_dlss.h"
+#include "video_core/renderer_vulkan/nvn/nvn_fsr3.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_temporal.h"
@@ -118,6 +119,7 @@ enum class SameSizeStage { Copy, Fsr1, Dlaa };
     } else {
         switch (Settings::values.nvn_upscaler.GetValue()) {
         case Settings::NvnUpscaler::Dlss:
+        case Settings::NvnUpscaler::Fsr3: // FSR 3.1 at 1:1 is its native anti-aliasing
             stage = SameSizeStage::Dlaa;
             break;
         case Settings::NvnUpscaler::Fsr1:
@@ -129,7 +131,7 @@ enum class SameSizeStage { Copy, Fsr1, Dlaa };
             break;
         }
     }
-    if (stage == SameSizeStage::Dlaa && !SinkDlss::Enabled()) {
+    if (stage == SameSizeStage::Dlaa && !Settings::NvnSinkTemporalUpscaler()) {
         static Common::BootCounter warned;
         if (warned.First()) {
             LOG_WARNING(Render_Vulkan, "[nvn] the same-size stage is DLAA but the sink's DLSS is "
@@ -178,13 +180,16 @@ void NoteUpscale(Context::Impl& impl, const auto& job, const char* stage) {
     impl.ndsr_upscaled_since_present = true;
     (job.game_dlss ? impl.status_game_idle : impl.status_network_idle) = 0;
     const std::string_view name{stage};
-    impl.dlss_upscaled_since_present = name.starts_with("DLSS") || name.starts_with("DLAA");
+    // A temporal upscaler (DLSS, DLAA or their stand-in FSR 3.1) made this frame's picture.
+    impl.dlss_upscaled_since_present =
+        name.starts_with("DLSS") || name.starts_with("DLAA") || name.starts_with("FSR3");
     impl.upscaled_stage = name.starts_with("DLSS") ? Stage::Dlss
                           : name.starts_with("DLAA") ? Stage::Dlaa
+                          : name.starts_with("FSR3") ? Stage::Fsr3
                           : name.starts_with("FSR1") ? Stage::Fsr1
                                                      : Stage::Bilinear;
     if (!impl.dlss_upscaled_since_present) {
-        // DLSS / DLAA name their own mode for the status bar (SinkDlss::Evaluate).
+        // DLSS / DLAA / FSR 3.1 name their own mode for the status bar (their Evaluate).
         namespace Status = VideoCommon::Nvn::UpscalerStatus;
         Status::Note(name.starts_with("FSR1") ? Status::Stage::Fsr1 : Status::Stage::Copy, false,
                      job.game_dlss ? Status::Slot::Game : Status::Slot::Network);
@@ -213,22 +218,54 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
         }
         return false;
     };
-    // Off unless the sink's DLSS is on (SinkDlss::Enabled): the caller's FSR1 / bilinear stage
-    // writes the output, as before.
-    if (!SinkDlss::Enabled() || sink_dlss_refused) {
-        return not_evaluated();
-    }
-    if (!sink_dlss) {
-        // One per context, shared by its queues (Streamline's state is process-wide).
-        sink_dlss = SinkDlss::Create(impl.device, *impl.allocator);
-        if (!sink_dlss) {
-            sink_dlss_refused = true; // Create said why, once
+    // AMD FSR 3.1 (nvn_fsr3.h) stands in for DLSS, with the same inputs: when it is the chosen
+    // upscaler (SinkFsr3::Enabled), and when DLSS is the choice but cannot run (no RTX GPU, no
+    // Streamline files, a failed evaluation). EDEN_NVN_FSR3=0 keeps it out of the second case.
+    last_temporal_fsr3 = false;
+    const bool fsr3_chosen = SinkFsr3::Enabled();
+    static const int fsr3_env = EnvOverride("EDEN_NVN_FSR3");
+    bool use_fsr3 = fsr3_chosen;
+    if (!use_fsr3) {
+        // Off unless the sink's DLSS is on (SinkDlss::Enabled): the caller's FSR1 / bilinear
+        // stage writes the output, as before.
+        if (!SinkDlss::Enabled()) {
             return not_evaluated();
         }
+        if (!sink_dlss_refused && !sink_dlss) {
+            // One per context, shared by its queues (Streamline's state is process-wide).
+            sink_dlss = SinkDlss::Create(impl.device, *impl.allocator);
+            if (!sink_dlss) {
+                sink_dlss_refused = true; // Create said why, once
+            }
+        }
+        if (!sink_dlss_refused && sink_dlss->Failed()) {
+            sink_dlss_refused = true; // it said why, once
+        }
+        if (sink_dlss_refused) {
+            if (fsr3_env == 0) {
+                return not_evaluated();
+            }
+            use_fsr3 = true;
+        }
     }
-    if (sink_dlss->Failed()) {
-        sink_dlss_refused = true; // it said why, once
-        return not_evaluated();
+    if (use_fsr3) {
+        if (sink_fsr3_refused) {
+            return not_evaluated();
+        }
+        if (!sink_fsr3) {
+            sink_fsr3 = SinkFsr3::Create(impl.device, *impl.allocator);
+            if (!sink_fsr3) {
+                sink_fsr3_refused = true; // Create said why, once
+                return not_evaluated();
+            }
+            if (!fsr3_chosen) {
+                LOG_INFO(Render_Vulkan, "[nvn] DLSS cannot run here: AMD FSR 3.1 stands in for it");
+            }
+        }
+        if (sink_fsr3->Failed()) {
+            sink_fsr3_refused = true; // it said why, once
+            return not_evaluated();
+        }
     }
     // DLSS picks DLAA from the sizes (render == output); `dlaa` is what RunUpscale asked for.
     static_cast<void>(dlaa);
@@ -321,7 +358,9 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
                                : job.auto_exposure || (in.hdr && job.exposure.texture != nullptr));
     in.pre_exposure = !job.host_inputs && job.pre_exposure > 0.0f ? job.pre_exposure : 1.0f;
     in.reset = job.reset;
-    in.viewport = job.viewport != 0 ? job.viewport : sink_dlss->NetworkViewport();
+    in.viewport = job.viewport != 0 ? job.viewport
+                  : use_fsr3        ? sink_fsr3->NetworkViewport()
+                                    : sink_dlss->NetworkViewport();
     in.present = impl.presents_recorded;
 
     // The inputs as DLSS reads them, ordered after their writers by the sink's tracking.
@@ -343,10 +382,18 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     // camera pair exists. Its pass binds a compute pipeline: the dirty marking below covers it.
     SinkDlss::Image motion_view; // EDEN_NVN_DLSS_DEBUG=motion: shown in place of the output
     if (temporal_job) {
+        // The size the scene draws' jitter is scaled to: the image DLSS reads (a twin of another
+        // size than the drawn images), or just its rectangle when that is a corner of a larger
+        // image the scene was not drawn into (Kirby Air Riders: 2560x1440 in 3072x1728).
+        const bool corner_rect =
+            in.color.x == 0 && in.color.y == 0 &&
+            (in.color.width != in.color.size.width || in.color.height != in.color.size.height);
+        const VkExtent2D colour_basis =
+            corner_rect ? VkExtent2D{in.color.width, in.color.height} : in.color.size;
         const SinkTemporal::Frame frame =
             temporal->BeginEvaluation(impl.device, *impl.allocator, host->HostCmd(), in.present,
                                       in.depth, {in.color.width, in.color.height}, in.output,
-                                      in.color.size, this, host->HostFlight().keepalive);
+                                      colour_basis, this, host->HostFlight().keepalive);
         in.jitter = frame.jitter;
         if (frame.motion.Valid() && SinkTemporal::DebugMotionView()) {
             motion_view = frame.motion;
@@ -362,7 +409,8 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
         }
     }
     const bool evaluated =
-        sink_dlss->Evaluate(host->HostCmd(), in, host->HostFlight().keepalive);
+        use_fsr3 ? sink_fsr3->Evaluate(host->HostCmd(), in, host->HostFlight().keepalive)
+                 : sink_dlss->Evaluate(host->HostCmd(), in, host->HostFlight().keepalive);
     if (temporal_job) {
         temporal->EndEvaluation(in.present, evaluated, job.scene_depth_serial, in.reset);
     }
@@ -377,10 +425,18 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     fixed_state_set = false;
     host->HostMarkWritten();
     if (!evaluated) {
-        sink_dlss_refused = sink_dlss->Failed();
+        if (use_fsr3) {
+            sink_fsr3_refused = sink_fsr3->Failed();
+        } else {
+            sink_dlss_refused = sink_dlss->Failed();
+        }
         return false;
     }
-    // DLSS's own RGBA16F output into the output rectangle (format conversion by the blit, 1:1).
+    last_temporal_fsr3 = use_fsr3;
+    // The upscaler's own RGBA16F output into the output rectangle (format conversion by the
+    // blit, 1:1).
+    const VkImage upscaled_image =
+        use_fsr3 ? sink_fsr3->OutputImage(in.viewport) : sink_dlss->OutputImage(in.viewport);
     Texture& output = *job.output.texture;
     host->HostTransition(*output.storage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     host->HostFlushBarrier();
@@ -418,7 +474,7 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
                                   *output.storage->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   view, VK_FILTER_LINEAR);
     } else {
-        host->HostCmd().BlitImage(sink_dlss->OutputImage(in.viewport), VK_IMAGE_LAYOUT_GENERAL,
+        host->HostCmd().BlitImage(upscaled_image, VK_IMAGE_LAYOUT_GENERAL,
                                   *output.storage->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   region, VK_FILTER_NEAREST);
     }
@@ -553,7 +609,7 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
         // bilinear blit, no FSR1 (EDEN_NVN_DLSS=1 below still wins).
         backend = VideoCore::Upscaler::Backend::Bilinear;
     }
-    if (job.host_inputs && SinkDlss::Enabled() &&
+    if (job.host_inputs && Settings::NvnSinkTemporalUpscaler() &&
         (setting == Settings::Upscaler::Auto || setting == Settings::Upscaler::Game)) {
         // EDEN_NVN_DLSS=1 or the NVN-HLE upscaler setting DLSS / DLAA: a replaced network is
         // written by the real DLSS (DLAA at 1:1); FSR1 still writes it whenever DLSS cannot run.
@@ -588,7 +644,7 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
             using VideoCore::Upscaler::DlaaRequestStage;
             if (choice == DlaaRequestStage::Dlaa) {
                 if (EvaluateDlss(job, true)) {
-                    stage = "DLAA";
+                    stage = last_temporal_fsr3 ? "FSR3 (native AA)" : "DLAA";
                     return true;
                 }
             } else if (choice == DlaaRequestStage::DlaaCrop) {
@@ -598,12 +654,13 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
                 cropped.width = job.output_rect.width;
                 cropped.height = job.output_rect.height;
                 if (EvaluateDlss(job, true, &cropped)) {
-                    stage = "DLAA (output-size crop)";
+                    stage = last_temporal_fsr3 ? "FSR3 (native AA, output-size crop)"
+                                               : "DLAA (output-size crop)";
                     return true;
                 }
             } else if (choice == DlaaRequestStage::Dlss) {
                 if (EvaluateDlss(job, false)) {
-                    stage = "DLSS (DLAA requested)";
+                    stage = last_temporal_fsr3 ? "FSR3" : "DLSS (DLAA requested)";
                     return true;
                 }
             } else {
@@ -613,13 +670,13 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
                 dlaa_input_too_large = true;
             }
         } else if (EvaluateDlss(job, false)) {
-            stage = "DLSS";
+            stage = last_temporal_fsr3 ? "FSR3" : "DLSS";
             return true;
         }
     }
     const bool use_fsr = backend == VideoCore::Upscaler::Backend::Fsr || dlss_requested;
     stage = dlaa_input_too_large ? "FSR1 (DLAA requested, input larger than output)"
-            : use_fsr         ? (dlss_requested ? "FSR1 (DLSS unavailable)" : "FSR1")
+            : use_fsr         ? (dlss_requested ? "FSR1 (DLSS / FSR3 unavailable)" : "FSR1")
                               : "bilinear";
     if (UpscaleWithoutDlss(job, use_fsr)) {
         return true;
@@ -798,12 +855,36 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
     // The scene's depth: the depth of the last pass that drew into that colour, at its size; when a
     // depth-less pass made the colour (a full-screen resolve: Kirby Air Riders), the frame's last
     // depth target of the colour's size.
+    // A network that reads a corner rectangle of a larger colour (Kirby Air Riders: the 2560x1440
+    // picture in a 3072x1728 image, made by a depth-less full-screen pass) drew its scene into
+    // targets of the rectangle's size: the frame's last depth target of that size is the scene's.
     std::shared_ptr<Texture> depth;
+    const bool corner_rect = input_rect.x == 0 && input_rect.y == 0 &&
+                             (input_rect.width != colour->desc.width ||
+                              input_rect.height != colour->desc.height);
     auto depth_it = impl.pass_depth_of_color.find(colour->serial);
     if (depth_it == impl.pass_depth_of_color.end()) {
         const u64 extent = (u64{colour->desc.width} << 32) | colour->desc.height;
-        if (const auto by_size = impl.last_depth_by_extent.find(extent);
-            by_size != impl.last_depth_by_extent.end()) {
+        // Of the depth targets of the rectangle's size, the one most depth-writing draws went
+        // into. They are counted only while the temporal inputs are on: without them the choice
+        // is the long-standing one below (the last depth target of the colour's size).
+        u64 most_drawn = 0;
+        u32 most_draws = 0;
+        if (corner_rect) {
+            for (const auto& [serial, draws] : impl.depth_write_draws) {
+                const auto texture = impl.textures.find(serial);
+                if (draws > most_draws && texture != impl.textures.end() && texture->second &&
+                    texture->second->desc.width == input_rect.width &&
+                    texture->second->desc.height == input_rect.height) {
+                    most_drawn = serial;
+                    most_draws = draws;
+                }
+            }
+        }
+        if (most_drawn != 0) {
+            depth_it = impl.pass_depth_of_color.emplace(colour->serial, most_drawn).first;
+        } else if (const auto by_size = impl.last_depth_by_extent.find(extent);
+                   by_size != impl.last_depth_by_extent.end()) {
             depth_it = impl.pass_depth_of_color.emplace(colour->serial, by_size->second).first;
         }
     }
@@ -814,8 +895,10 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
             (texture->second->storage->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
             texture->second->storage->type == VK_IMAGE_TYPE_2D &&
             texture->second->storage->samples == VK_SAMPLE_COUNT_1_BIT &&
-            texture->second->desc.width == colour->desc.width &&
-            texture->second->desc.height == colour->desc.height) {
+            ((texture->second->desc.width == colour->desc.width &&
+              texture->second->desc.height == colour->desc.height) ||
+             (corner_rect && texture->second->desc.width == input_rect.width &&
+              texture->second->desc.height == input_rect.height))) {
             depth = texture->second;
         }
     }
@@ -860,6 +943,14 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
         }
     }
     job.scene_depth_serial = depth ? depth->serial : 0;
+    if (static u64 census = 0; census++ % 900 == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] census: network at present {}: colour {:#x} {}x{} fmt {}, network input "
+                 "{:#x}, scene depth {:#x}",
+                 impl.presents_recorded, colour->serial, colour->desc.width, colour->desc.height,
+                 static_cast<u32>(colour->host.format), network_input->serial,
+                 depth ? depth->serial : 0);
+    }
     // The Resolution setting: the scene was drawn at the scaled size, and the upscaler is fed the
     // twin (and the depth twin) with the rectangle in its pixels; anything the twins cannot serve
     // leaves the guest-sized images, and the log line says why. A twin the output's size or

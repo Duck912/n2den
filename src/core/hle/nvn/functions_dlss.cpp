@@ -312,7 +312,7 @@ std::optional<RenderSizes> GameRenderSizes(const Call& c, u32 method, s32 width,
         // "Native (DLAA)" with the NVIDIA DLSS / DLAA upscaler: the scene at the full output size.
         // (Fast Fusion asks for Performance in races.) Console native
         // keeps the game's own choice, as on the console.
-        if (!Settings::ResolveNvnHle().hle || !Settings::NvnSinkDlss()) {
+        if (!Settings::ResolveNvnHle().hle || !Settings::NvnSinkTemporalUpscaler()) {
             return sizes;
         }
         quality_method = MethodDlaa;

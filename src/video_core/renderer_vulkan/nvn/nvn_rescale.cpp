@@ -58,7 +58,8 @@ Rescale::Shape Context::Impl::RescaleShapeOf(const Storage& s, bool alias) const
     shape.height = s.extent.height;
     shape.max_dimension = (std::min)(device.GetMaxFramebufferWidth(), device.GetMaxFramebufferHeight());
     // PC-style upscaling scales only what the one upscale to the display needs.
-    if (Settings::values.nvn_upscaler.GetValue() == Settings::NvnUpscaler::Dlss) {
+    if (Settings::values.nvn_upscaler.GetValue() == Settings::NvnUpscaler::Dlss ||
+        Settings::NvnSinkFsr3()) {
         shape.screen_only = true;
         shape.height_limit = Settings::DockedDisplayHeight();
     }

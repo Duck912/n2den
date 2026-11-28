@@ -794,6 +794,18 @@ bool NvnSinkDlss() {
     return values.nvn_upscaler.GetValue() == NvnUpscaler::Dlss || NvnConsoleNative();
 }
 
+bool NvnSinkFsr3() {
+    static const std::optional<bool> environment = NvnEnvironmentSwitch("EDEN_NVN_FSR3");
+    if (environment.has_value()) {
+        return *environment;
+    }
+    return values.nvn_upscaler.GetValue() == NvnUpscaler::Fsr3;
+}
+
+bool NvnSinkTemporalUpscaler() {
+    return NvnSinkFsr3() || NvnSinkDlss();
+}
+
 bool NvnConsoleNative() {
     return values.nvn_upscaler.GetValue() == NvnUpscaler::Auto;
 }
@@ -812,8 +824,10 @@ bool NvnDlssTemporalRequested() {
     if (environment.has_value()) {
         return *environment;
     }
-    return values.nvn_dlss_temporal.GetValue() &&
-           values.nvn_upscaler.GetValue() == NvnUpscaler::Dlss;
+    // FSR 3.1 always asks for them: without motion vectors and jitter it smears everything that
+    // moves (seen in Kirby Air Riders), where DLSS only loses detail.
+    return NvnSinkFsr3() || (values.nvn_dlss_temporal.GetValue() &&
+                             values.nvn_upscaler.GetValue() == NvnUpscaler::Dlss);
 }
 
 bool NvnBilinearUpscale() {
@@ -821,7 +835,7 @@ bool NvnBilinearUpscale() {
 }
 
 NvnDlssQuality NvnDlssSceneQuality() {
-    if (!ResolveNvnHle().hle || !NvnSinkDlss()) {
+    if (!ResolveNvnHle().hle || !NvnSinkTemporalUpscaler()) {
         return NvnDlssQuality::Native;
     }
     return values.nvn_dlss_quality.GetValue();

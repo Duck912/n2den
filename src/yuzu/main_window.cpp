@@ -4322,6 +4322,9 @@ void MainWindow::UpdateGpuBackendButton() {
             case Stage::DlssUltraPerformance:
                 name = tr("DLSS Ultra Performance");
                 break;
+            case Stage::Fsr3:
+                name = tr("FSR 3.1");
+                break;
             case Stage::GameNetwork:
                 name = tr("Game network");
                 break;

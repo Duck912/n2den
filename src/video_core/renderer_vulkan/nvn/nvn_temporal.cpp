@@ -264,7 +264,7 @@ bool SinkTemporal::Enabled() {
     if (!Settings::NvnDlssTemporalRequested()) {
         return false;
     }
-    if (!SinkDlss::Enabled()) {
+    if (!Settings::NvnSinkTemporalUpscaler()) {
         static Common::BootCounter warned;
         if (warned.First()) {
             LOG_WARNING(Render_Vulkan, "[nvn] dlss temporal: asked for, but the sink's DLSS is off "
@@ -399,52 +399,108 @@ void SinkTemporal::OfferCamera(u64 present, const std::function<std::optional<u3
         std::memcpy(&value, &bits, sizeof(value));
         return value;
     };
-    // The checks first (6 words), the matrices only for a block that passes them.
+    // The known camera block layouts, each accepted only by its own checks (never by a title
+    // id): the checks first (6 words), the matrices only for a block that passes them.
+    //  - Ocarina of Time (Longshot's layout): view-projection +0x30, projection +0x70 (w row
+    //    +0xa0), target size +0x120.
+    //  - Kirby Air Riders: view 3x4 +0x30, projection +0x60 (w row +0x90), target size +0x1e0;
+    //    its view-projection at +0xe0 has no translation (camera-relative), so the full one is
+    //    made here as projection * view.
+    struct Layout {
+        const char* name;
+        u32 w_row;
+        u32 size;
+        u32 projection;
+        u32 view_projection; ///< 0: none, made from `view`
+        u32 view;            ///< 3 rows of 4 (rotation, translation)
+    };
+    static constexpr std::array<Layout, 2> LAYOUTS{{
+        {"view-projection +0x30, projection +0x70, w row +0xa0, target size +0x120", 0xa0, 0x120,
+         0x70, 0x30, 0},
+        {"view 3x4 +0x30, projection +0x60, w row +0x90, target size +0x1e0", 0x90, 0x1e0, 0x60, 0,
+         0x30},
+    }};
+    const Layout* layout = nullptr;
     std::array<u32, 4> w_row{};
     std::array<u32, 2> size{};
-    for (u32 i = 0; i < 4; ++i) {
-        const std::optional<u32> word = read(0xa0 + i * 4);
-        if (!word) {
-            const std::scoped_lock lock{mutex};
-            Reject("the binding is unbound or smaller than 0x128 bytes");
-            return;
+    bool readable = false;
+    for (const Layout& candidate : LAYOUTS) {
+        bool complete = true;
+        for (u32 i = 0; i < 4 && complete; ++i) {
+            const std::optional<u32> word = read(candidate.w_row + i * 4);
+            complete = word.has_value();
+            w_row[i] = word.value_or(0);
         }
-        w_row[i] = *word;
-    }
-    for (u32 i = 0; i < 2; ++i) {
-        const std::optional<u32> word = read(0x120 + i * 4);
-        if (!word) {
-            const std::scoped_lock lock{mutex};
-            Reject("the binding is smaller than 0x128 bytes");
-            return;
+        for (u32 i = 0; i < 2 && complete; ++i) {
+            const std::optional<u32> word = read(candidate.size + i * 4);
+            complete = word.has_value();
+            size[i] = word.value_or(0);
         }
-        size[i] = *word;
+        if (!complete) {
+            continue;
+        }
+        readable = true;
+        if (as_float(w_row[0]) == 0.0f && as_float(w_row[1]) == 0.0f &&
+            as_float(w_row[2]) == -1.0f && as_float(w_row[3]) == 0.0f &&
+            as_float(size[0]) == static_cast<f32>(target.width) &&
+            as_float(size[1]) == static_cast<f32>(target.height)) {
+            layout = &candidate;
+            break;
+        }
     }
-    if (as_float(w_row[0]) != 0.0f || as_float(w_row[1]) != 0.0f || as_float(w_row[2]) != -1.0f ||
-        as_float(w_row[3]) != 0.0f) {
+    if (layout == nullptr) {
         const std::scoped_lock lock{mutex};
-        Reject("the projection's w row at +0xa0 is not (0, 0, -1, 0)", w_row[0], w_row[1], w_row[2],
-               w_row[3]);
-        return;
-    }
-    if (as_float(size[0]) != static_cast<f32>(target.width) ||
-        as_float(size[1]) != static_cast<f32>(target.height)) {
-        const std::scoped_lock lock{mutex};
-        Reject("the size at +0x120 is not the scene target's (target width, height follow)",
-               size[0], size[1], target.width, target.height);
+        if (!readable) {
+            Reject("the binding is unbound or smaller than a camera block");
+        } else {
+            Reject("no known layout's projection w row is (0, 0, -1, 0) with the scene target's "
+                   "size behind it (the last layout's w row follows)",
+                   w_row[0], w_row[1], w_row[2], w_row[3]);
+        }
         return;
     }
     Camera found;
     for (u32 i = 0; i < 16; ++i) {
-        const std::optional<u32> vp = read(0x30 + i * 4);
-        const std::optional<u32> p = read(0x70 + i * 4);
-        if (!vp || !p) {
+        const std::optional<u32> word = read(layout->projection + i * 4);
+        if (!word) {
             const std::scoped_lock lock{mutex};
-            Reject("the matrices at +0x30 / +0x70 are unreadable");
+            Reject("the projection is unreadable");
             return;
         }
-        found.view_projection[i] = as_float(*vp);
-        found.projection[i] = as_float(*p);
+        found.projection[i] = as_float(*word);
+    }
+    if (layout->view_projection != 0) {
+        for (u32 i = 0; i < 16; ++i) {
+            const std::optional<u32> word = read(layout->view_projection + i * 4);
+            if (!word) {
+                const std::scoped_lock lock{mutex};
+                Reject("the view-projection is unreadable");
+                return;
+            }
+            found.view_projection[i] = as_float(*word);
+        }
+    } else {
+        std::array<f32, 16> view{};
+        view[15] = 1.0f;
+        for (u32 i = 0; i < 12; ++i) {
+            const std::optional<u32> word = read(layout->view + i * 4);
+            if (!word) {
+                const std::scoped_lock lock{mutex};
+                Reject("the view matrix is unreadable");
+                return;
+            }
+            view[i] = as_float(*word);
+        }
+        for (u32 row = 0; row < 4; ++row) {
+            for (u32 column = 0; column < 4; ++column) {
+                f64 sum = 0.0;
+                for (u32 k = 0; k < 4; ++k) {
+                    sum += static_cast<f64>(found.projection[row * 4 + k]) *
+                           static_cast<f64>(view[k * 4 + column]);
+                }
+                found.view_projection[row * 4 + column] = static_cast<f32>(sum);
+            }
+        }
     }
     const auto finite = [](const std::array<f32, 16>& m) {
         return std::ranges::all_of(m, [](f32 v) { return std::isfinite(v); });
@@ -486,11 +542,11 @@ void SinkTemporal::OfferCamera(u64 present, const std::function<std::optional<u3
         const f32 far_z = depth_mode == 0 ? p[11] / (p[10] + 1.0f) : p[11] / (p[10] + 1.0f);
         const f32 fov = 2.0f * std::atan(1.0f / p[5]) * 57.29578f;
         LOG_INFO(Render_Vulkan,
-                 "[nvn] dlss temporal: camera block accepted ({} uniform binding 0: "
-                 "view-projection +0x30, projection +0x70, w row +0xa0, target size +0x120 = "
+                 "[nvn] dlss temporal: camera block accepted ({} uniform binding 0: {} = "
                  "{}x{}); near {}, far {}, vfov {:.1f} deg, clip depth {}, depth range {}..{}, "
                  "depth {}",
-                 mesh ? "mesh" : "vertex", target.width, target.height, near_z, far_z, fov,
+                 mesh ? "mesh" : "vertex", layout->name, target.width, target.height, near_z,
+                 far_z, fov,
                  depth_mode == 0 ? "-1..1" : "0..1", depth_min, depth_max,
                  inverted ? "inverted" : "not inverted");
     }

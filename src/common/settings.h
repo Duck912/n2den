@@ -1176,6 +1176,12 @@ struct NvnHleChoice {
 // The sink evaluates DLSS/DLAA itself: EDEN_NVN_DLSS ("1" on, anything else off), else
 // nvn_upscaler == Dlss or Console native (Auto, for the game's own DLSS calls).
 [[nodiscard]] bool NvnSinkDlss();
+// The sink evaluates AMD FSR 3.1 where it would evaluate DLSS (replaced networks and the game's
+// own DLSS calls): EDEN_NVN_FSR3 ("1" on, anything else off), else nvn_upscaler == Fsr3. It wins
+// over NvnSinkDlss() when both are on.
+[[nodiscard]] bool NvnSinkFsr3();
+// A temporal upscaler (DLSS or FSR 3.1) writes the output: NvnSinkDlss() || NvnSinkFsr3().
+[[nodiscard]] bool NvnSinkTemporalUpscaler();
 // NVN-HLE upscaler "Console native" (nvn_upscaler == Auto): the game's own upscaling runs as on
 // the console: its networks (NDSR) as it ships them, its DLSS calls on real DLSS.
 [[nodiscard]] bool NvnConsoleNative();
@@ -1183,8 +1189,8 @@ struct NvnHleChoice {
 // EDEN_NVN_REPLACE_SAME_SIZE_NETWORK ("1" on, anything else off), else nvn_upscaler != Auto.
 [[nodiscard]] bool NvnReplaceSameSizeNetwork();
 // DLSS temporal inputs (jitter, camera motion vectors) are asked for: EDEN_NVN_DLSS_TEMPORAL ("1"
-// on, anything else off), else nvn_dlss_temporal while nvn_upscaler == Dlss. They also need
-// NvnSinkDlss().
+// on, anything else off), else nvn_dlss_temporal while nvn_upscaler == Dlss, and always with
+// NvnSinkFsr3(). They also need NvnSinkTemporalUpscaler().
 [[nodiscard]] bool NvnDlssTemporalRequested();
 // A replaced network that enlarges the picture is written by a plain bilinear blit instead of
 // FSR 1: nvn_upscaler == Copy (no variable of its own; EDEN_NVN_DLSS=1 still makes DLSS write it).
