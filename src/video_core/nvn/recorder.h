@@ -95,6 +95,7 @@ struct SyncState {
     bool fenced;
     bool signaled;
     u64 fence_seq;
+    u64 prev_fence_seq = 0; ///< the fence before fence_seq (0: none or not a real fence)
 };
 
 enum class SyncWaitResult { AlreadySignaled, ConditionSatisfied, TimeoutExpired, Failed };

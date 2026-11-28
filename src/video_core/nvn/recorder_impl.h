@@ -275,6 +275,8 @@ constexpr u64 SYNC_SIGNALED_WITHOUT_FENCE = ~u64{0};
 
 struct SyncObject : Object {
     std::atomic<u64> fence_seq{0};
+    /// The fence before fence_seq (0: none): EDEN_NX2_SYNC_LAG waits for it instead (one more frame in flight).
+    std::atomic<u64> prev_fence_seq{0};
 };
 
 struct EventObject : Object {

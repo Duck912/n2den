@@ -745,6 +745,7 @@ u64 Recorder::Impl::FinishSubmitLocked(QueueObject& queue, Submission&& submissi
     for (const Action& action : actions) {
         if (action.kind == Action::Kind::FenceSync) {
             if (SyncObject* sync = syncs.Get(action.a)) {
+                sync->prev_fence_seq.store(sync->fence_seq.load());
                 sync->fence_seq.store(seq);
             }
         } else if (action.kind == Action::Kind::SignalEvent) {
@@ -1902,7 +1903,9 @@ std::optional<SyncState> Recorder::GetSyncState(u64 sync_va) {
     if (fence == SYNC_SIGNALED_WITHOUT_FENCE) {
         return SyncState{false, true, 0};
     }
-    return SyncState{fence != 0, fence != 0 && impl->completed_seq.load() >= fence, fence};
+    const u64 prev = sync->prev_fence_seq.load();
+    return SyncState{fence != 0, fence != 0 && impl->completed_seq.load() >= fence, fence,
+                     prev == SYNC_SIGNALED_WITHOUT_FENCE ? 0 : prev};
 }
 
 SyncWaitResult Recorder::SyncWait(u64 sync_va, std::chrono::nanoseconds timeout) {
