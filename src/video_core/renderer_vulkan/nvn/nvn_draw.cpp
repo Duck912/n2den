@@ -843,6 +843,8 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
                     depth_target.texture->serial;
             }
         }
+        const auto& d = depth_target.texture->desc;
+        impl.last_depth_by_extent[(u64{d.width} << 32) | d.height] = depth_target.texture->serial;
     }
     DecideTargetScale();
     pipeline_dirty = true;

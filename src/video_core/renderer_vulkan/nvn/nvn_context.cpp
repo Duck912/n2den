@@ -2657,6 +2657,13 @@ void Context::CollectStats(std::vector<VideoCommon::Nvn::SinkStat>& out) const {
     out.push_back({"alias_transfers: reused the submission's scratch chunk",
                    impl->stats.alias_scratch_reuses.load()});
     if (impl->RescaleFactor().Active()) {
+        // In the log with every status line (the TSV rows come only with census reports at exit).
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] rescale: scaled passes {} guest-sized passes {} downscales {} upscales {} twin copies {} "
+                 "twin samples {}",
+                 impl->stats.rescale_passes.load(), impl->stats.rescale_native_passes.load(),
+                 impl->stats.rescale_downscales.load(), impl->stats.rescale_upscales.load(),
+                 impl->stats.rescale_copies.load(), impl->stats.rescale_twin_samples.load());
         out.push_back({"resolution scale: passes drawn at the scaled size",
                        impl->stats.rescale_passes.load()});
         out.push_back({"resolution scale: passes that stayed guest size (an attachment is not "

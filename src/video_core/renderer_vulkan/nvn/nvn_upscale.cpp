@@ -795,10 +795,19 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
         }
         return false;
     }
-    // The scene's depth: the depth of the last pass that drew into that colour, at its size.
+    // The scene's depth: the depth of the last pass that drew into that colour, at its size; when a
+    // depth-less pass made the colour (a full-screen resolve: Kirby Air Riders), the frame's last
+    // depth target of the colour's size.
     std::shared_ptr<Texture> depth;
-    if (const auto it = impl.pass_depth_of_color.find(colour->serial);
-        it != impl.pass_depth_of_color.end()) {
+    auto depth_it = impl.pass_depth_of_color.find(colour->serial);
+    if (depth_it == impl.pass_depth_of_color.end()) {
+        const u64 extent = (u64{colour->desc.width} << 32) | colour->desc.height;
+        if (const auto by_size = impl.last_depth_by_extent.find(extent);
+            by_size != impl.last_depth_by_extent.end()) {
+            depth_it = impl.pass_depth_of_color.emplace(colour->serial, by_size->second).first;
+        }
+    }
+    if (const auto it = depth_it; it != impl.pass_depth_of_color.end()) {
         if (const auto texture = impl.textures.find(it->second);
             texture != impl.textures.end() && texture->second && texture->second->storage &&
             texture->second->storage->image && texture->second->host.depth &&

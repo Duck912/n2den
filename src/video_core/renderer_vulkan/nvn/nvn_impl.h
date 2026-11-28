@@ -957,6 +957,10 @@ struct Context::Impl {
     /// (the scene's depth for the scene colour), and whether a compute program holds tensor math
     /// (by program hash; the code never changes).
     std::unordered_map<u64, u64> pass_depth_of_color;
+    /// The depth texture serial of the last render pass with a depth attachment, by its guest extent
+    /// (width << 32 | height): the scene depth for a network whose colour a depth-less pass made
+    /// (Kirby Air Riders' NDSR input is a full-screen pass). Cleared with pass_depth_of_color.
+    std::unordered_map<u64, u64> last_depth_by_extent;
     std::unordered_map<u64, bool> program_tensor_math;
     vk::Queue queue;
     vk::CommandPool command_pool;

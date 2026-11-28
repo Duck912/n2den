@@ -974,6 +974,15 @@ std::shared_ptr<Texture> DrawContext::ScaledTextureFor(Texture& texture, bool gr
         (graphics && !targets_scaled)) {
         return nullptr;
     }
+    // Diagnostics: EDEN_NX2_RESCALE_COMPUTE_NATIVE=1 makes compute dispatches read the guest-sized images
+    // (the twin is downscaled first), to tell a compute-side scaling fault from a graphics-side one.
+    static const bool compute_native = [] {
+        const char* v = std::getenv("EDEN_NX2_RESCALE_COMPUTE_NATIVE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!graphics && compute_native) {
+        return nullptr;
+    }
     Storage& twin_storage = *s.scaled;
     if (twin_storage.image_failed) {
         return nullptr;

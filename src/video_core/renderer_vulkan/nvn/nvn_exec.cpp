@@ -6991,6 +6991,7 @@ void Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
     impl.compute_chain_count = 0;
     impl.compute_chain_next = 0;
     impl.pass_depth_of_color.clear();
+    impl.last_depth_by_extent.clear();
     // For the status bar: the stage that actually wrote the frame and its real input/output sizes.
     const Rescale::Factor setting = impl.RescaleFactor();
     VideoCore::GameFrameSize::Publish({

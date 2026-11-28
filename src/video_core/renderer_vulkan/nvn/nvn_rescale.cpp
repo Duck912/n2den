@@ -5,6 +5,7 @@
 // rules are in nvn_rescale.h; the recording around them (when a twin is made current, what a write
 // does to the pair) is in nvn_exec.cpp (Recorder) and nvn_draw*.cpp (DrawContext).
 
+#include <cstdlib>
 #include <algorithm>
 
 #include "common/settings.h"
@@ -104,7 +105,13 @@ void Context::Impl::RecordScaleBlit(vk::CommandBuffer cmd, Storage& native, bool
     Storage& destination = to_scaled ? twin : native;
     // Colour is filtered (as the emulated GPU's BlitScale); depth, stencil and integer formats
     // may only be blitted nearest.
-    const bool filtered = native.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+    // Diagnostics: EDEN_NX2_RESCALE_BLIT_NEAREST=1 blits every format nearest (packed normals, ids and
+    // histories survive a twin <-> guest round trip unblended).
+    static const bool force_nearest = [] {
+        const char* v = std::getenv("EDEN_NX2_RESCALE_BLIT_NEAREST");
+        return v != nullptr && v[0] == '1';
+    }();
+    const bool filtered = !force_nearest && native.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
                           !VideoCore::Surface::IsPixelFormatInteger(native.host.pixel_format);
     const VkImageSubresourceLayers layers{
         .aspectMask = native.aspect,
