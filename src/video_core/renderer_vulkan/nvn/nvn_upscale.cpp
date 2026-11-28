@@ -943,7 +943,14 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
         }
     }
     job.scene_depth_serial = depth ? depth->serial : 0;
-    if (static u64 census = 0; census++ % 900 == 0) {
+    // EDEN_NVN_TEMPORAL_CENSUS=<n> (nvn_draw.cpp TemporalCensus): the census presents also name
+    // what the replacement chose.
+    static const int census_every = [] {
+        const char* const value = std::getenv("EDEN_NVN_TEMPORAL_CENSUS");
+        return value != nullptr && value[0] != '\0' ? std::atoi(value) : 0;
+    }();
+    if (census_every > 0 && impl.presents_recorded >= 2 &&
+        impl.presents_recorded % static_cast<u64>(census_every) <= 1) {
         LOG_INFO(Render_Vulkan,
                  "[nvn] census: network at present {}: colour {:#x} {}x{} fmt {}, network input "
                  "{:#x}, scene depth {:#x}",

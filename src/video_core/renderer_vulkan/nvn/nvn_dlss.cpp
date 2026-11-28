@@ -252,7 +252,7 @@ std::shared_ptr<SinkDlss> SinkDlss::Create(const Device& device, MemoryAllocator
             logged = true;
             LOG_WARNING(Render_Vulkan,
                         "[nvn] dlss: DLSS is on but cannot run: {} (result {}); the "
-                        "replacement falls back to its copy / FSR1 stage",
+                        "replacement falls back to AMD FSR 3.1, else its copy / FSR1 stage",
                         why, result);
         }
         return nullptr;
@@ -307,7 +307,7 @@ void SinkDlss::Fail(const char* what, int result) {
     if (!failed) {
         LOG_ERROR(Render_Vulkan,
                   "[nvn] dlss: {} failed (Streamline result {}); DLSS stays off for the session, "
-                  "the replacement falls back to its copy / FSR1 stage",
+                  "the replacement falls back to AMD FSR 3.1, else its copy / FSR1 stage",
                   what, result);
     }
     failed = true;

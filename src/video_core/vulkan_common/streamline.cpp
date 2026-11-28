@@ -96,8 +96,10 @@ const char* Fallback(bool sentence_start = false) {
     if (Settings::values.upscaler.GetValue() == Settings::Upscaler::NvidiaDlss) {
         return sentence_start ? "The game's own DLSS runs" : "the game's own DLSS runs";
     }
-    return sentence_start ? "The NVN-HLE sink falls back to its copy / FSR1 stage"
-                          : "the NVN-HLE sink falls back to its copy / FSR1 stage";
+    return sentence_start ? "AMD FSR 3.1 stands in under NVN-HLE (its copy / FSR1 stage where "
+                            "FSR 3.1 cannot run either)"
+                          : "AMD FSR 3.1 stands in under NVN-HLE (its copy / FSR1 stage where "
+                            "FSR 3.1 cannot run either)";
 }
 
 /// Where the user may put sl.interposer.dll: EDEN_STREAMLINE_DIR, the user folder's "streamline"

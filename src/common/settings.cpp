@@ -820,6 +820,8 @@ bool NvnReplaceSameSizeNetwork() {
 }
 
 bool NvnDlssTemporalRequested() {
+    // The variable wins over everything, as the other EDEN_NVN_* switches do: "0" also takes the
+    // temporal inputs from FSR 3.1 (which then upscales each frame on its own, nvn_fsr3.cpp).
     static const std::optional<bool> environment = NvnEnvironmentSwitch("EDEN_NVN_DLSS_TEMPORAL");
     if (environment.has_value()) {
         return *environment;
