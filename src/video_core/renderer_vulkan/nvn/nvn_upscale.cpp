@@ -882,8 +882,9 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
             factor, {static_cast<s32>(output_rect.x), static_cast<s32>(output_rect.y),
                      output_rect.width, output_rect.height});
         std::shared_ptr<Texture> output_twin;
-        if (Rescale::Classify(factor, impl.RescaleShapeOf(*output->storage, false)) ==
-            Rescale::Reason::Eligible) {
+        if ((!RescaleAfterUpscale() || RescaleOutputEnabled()) &&
+            Rescale::Classify(factor, impl.RescaleShapeOf(*output->storage, false)) ==
+                Rescale::Reason::Eligible) {
             output_twin = impl.ScaledTextureOf(*output);
             if (output_twin != nullptr &&
                 (!impl.EnsureImage(*output_twin->storage) || scaled_output.width == 0 ||
@@ -948,8 +949,8 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
     job.prefer_dlss = factor.Active() &&
                       VideoCore::Upscaler::Effective() == Settings::Upscaler::Auto;
     const char* stage = nullptr;
-    if (input_rect.width == output_rect.width && input_rect.height == output_rect.height) {
-        // A 1:1 network (only accepted under EDEN_NVN_REPLACE_SAME_SIZE_NETWORK=1, see
+    if (job.input_rect.width == job.output_rect.width && job.input_rect.height == job.output_rect.height) {
+        // A 1:1 network (in the job's own rectangles: one written into the scaled output's twin is an upscale) (only accepted under EDEN_NVN_REPLACE_SAME_SIZE_NETWORK=1, see
         // nvn_compute.cpp): the stage is the experiment's, not the upscaler setting's.
         // `colour` is the scene colour traced back through the packing prepass (linear, as for
         // a real upscale), not the network's sqrt-encoded input, so it is written as it is.

@@ -55,6 +55,12 @@ namespace Vulkan::Nvn {
 /// EDEN_NX2_RESCALE_AFTER_UPSCALE=1 (nvn_draw.cpp): the Resolution setting scales only what comes after an upscale
 /// that wrote a scaled output (the scene stays at the game's own size).
 [[nodiscard]] bool RescaleAfterUpscale();
+/// A switch from the process environment as Windows holds it (an embedder sets it at run time with
+/// SetEnvironmentVariable; a CRT copy of the environment would not see it): its integer value, `fallback` when unset.
+[[nodiscard]] int ProcessEnvInt(const char* name, int fallback);
+/// EDEN_NX2_RESCALE_OUTPUT (default 1, read at every upscale, so it can change while the game runs): 0 keeps the
+/// upscale's output guest-sized in the after-upscale mode (nothing is scaled: the game's own output size).
+[[nodiscard]] bool RescaleOutputEnabled();
 
 class SinkDlss;
 class SinkTemporal;

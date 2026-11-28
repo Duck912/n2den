@@ -852,12 +852,32 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
     temporal_targets_dirty = true;
 }
 
+#ifdef _WIN32
+extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char* name, char* buffer,
+                                                                                unsigned long size);
+#endif
+
+int ProcessEnvInt(const char* name, int fallback) {
+#ifdef _WIN32
+    char buffer[32];
+    const unsigned long n = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
+    if (n == 0 || n >= sizeof(buffer)) {
+        return fallback;
+    }
+    return std::atoi(buffer);
+#else
+    const char* v = std::getenv(name);
+    return v != nullptr ? std::atoi(v) : fallback;
+#endif
+}
+
 bool RescaleAfterUpscale() {
-    static const bool on = [] {
-        const char* v = std::getenv("EDEN_NX2_RESCALE_AFTER_UPSCALE");
-        return v != nullptr && v[0] == '1';
-    }();
+    static const bool on = ProcessEnvInt("EDEN_NX2_RESCALE_AFTER_UPSCALE", 0) == 1;
     return on;
+}
+
+bool RescaleOutputEnabled() {
+    return ProcessEnvInt("EDEN_NX2_RESCALE_OUTPUT", 1) != 0;
 }
 
 void DrawContext::DecideTargetScale() {

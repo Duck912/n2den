@@ -48,7 +48,9 @@ namespace {
 /// (IsSameSizeNetworkDispatch) is replaced too, by the same-size stage (nvn_upscale.cpp). Off,
 /// such a network runs as before.
 [[nodiscard]] bool ReplaceSameSizeNetwork() {
-    const bool on = Settings::NvnReplaceSameSizeNetwork();
+    // With the Resolution setting scaling only after the upscale, a 1:1 network (the game's internal size = its output)
+    // still becomes an upscale: its output is the scaled twin (Kirby Air Riders at Quality on a 4K output: 2560x1440 -> 4K).
+    const bool on = Settings::NvnReplaceSameSizeNetwork() || RescaleAfterUpscale();
     static Common::BootCounter logged;
     if (on && logged.First()) {
         LOG_INFO(Render_Vulkan, "[nvn] a same-size upscaling network is replaced "

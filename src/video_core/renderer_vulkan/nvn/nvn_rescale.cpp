@@ -10,6 +10,7 @@
 
 #include "common/settings.h"
 #include "common/logging.h"
+#include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
 #include "video_core/surface.h"
 
@@ -110,10 +111,7 @@ void Context::Impl::RecordScaleBlit(vk::CommandBuffer cmd, Storage& native, bool
     // =2: only floating-point colour (HDR scene colour, lighting) is filtered; normalized and integer formats
     // (packed normals, ids, histories) are nearest. At fractional factors a nearest upscale repeats rows and
     // columns unevenly (1, 2, 1, 2 at 1.5X), a grid over everything a dispatch wrote at the guest size.
-    static const int nearest_mode = [] {
-        const char* v = std::getenv("EDEN_NX2_RESCALE_BLIT_NEAREST");
-        return v != nullptr ? std::atoi(v) : 0;
-    }();
+    static const int nearest_mode = ProcessEnvInt("EDEN_NX2_RESCALE_BLIT_NEAREST", 0);
     const auto is_float = [](VkFormat f) {
         switch (f) {
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
