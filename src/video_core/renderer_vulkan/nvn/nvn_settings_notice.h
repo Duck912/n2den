@@ -39,6 +39,7 @@ struct PresentSettingsView {
         result.emplace_back("Anti-aliasing or post-processing "
                             "(not available on NVN-HLE)");
     }
+    // No frame generation type is offered on NVN-HLE yet (FrameGenTypeSupported).
     if (view.frame_gen && !FrameGenTypeSupported(view.frame_gen_type)) {
         result.emplace_back("Frame Generation (not available on NVN-HLE)");
     }

@@ -920,33 +920,72 @@ is presented stays pending until the next present; a present that fails before r
 gives the claim back. The layer stack of the request is not consulted: the replay only has the
 guest's own picture. Pure parts (`nvn_screenshot.{h,cpp}`) are tested in `tests/nvn/screenshot.cpp`.
 
-**Frame generation** (`nvn_frame_gen.{h,cpp}`, `PresentFrameGen`): created by the renderer's
-`Context` constructor and owned by the replay thread. `RecordPresent` calls `PresentFrameGen::Process`
-after the last stage that writes the frame (blit or passes, DLAA, DLSS 5, final FSR); the screenshot and
-capture read-backs do not read the frame (they read the present's source: the passes sample it in GENERAL,
-the blit reads it in TRANSFER_SRC). It runs the same `FrameGen::Process` DLSS branch as `RendererVulkan::Composite`
-(Streamline constants, tags, options, Reflex, the `[dlss] rendered_fps=` line, pause/resume lines), so
-that logic exists once. Only the motion-vector source differs: `FrameGen`'s `DlssInputProvider` hook
-records `MotionVectorGenerator::Process(cmdbuf, ...)` of the presented frame into the present's own
-command buffer (a barrier first makes the final writer's output visible to the flow pass). A resize
-(`NeedsResize`) does not wait for the GPU as the legacy path does: the old generator is moved into the
-flight's `keepalive` and a new one is created. `frame.dlss_frame_index` is set (UINT32_MAX when the
-frame does not generate) before `PresentFrame` hands the frame over, so the Streamline-hooked
-`vkQueuePresent` of `PresentManager::CopyToSwapchain` generates the extra frames. `ExecutePresent`
-brackets `Recorder::Finish` (the queue submission) with the PCL render-submit markers; the simulation
-markers and `slReflexSleep` are inside `FrameGen::Process`. `async_presentation` keeps DLSS-G off (one
-log line, as in the legacy path); `[dlss] DLSS-G on the HLE present path` is logged when the first
-frame generates. FSR3 and Lossless Scaling run the same `FrameGen` chains as the emulated GPU,
-recording through the shared `PassRecorder`: `Process` records the chain and returns how many frames
-to generate (the pacer plans with `PresentTarget::MaxExtraFrames()`), `GenerateFrames` acquires that
-many more frames, `GenerateInto` writes each, the one submission signals all their `render_ready`
-semaphores, and `ExecutePresent` presents the generated frames before the real one (counted in
-`Core::g_generated_frames`). `Fsr3FrameGen` keeps one descriptor set per image view, because several
-generated frames are recorded before any of them runs. Frame generation is only missing from builds
-without HAS_LSFG (`FrameGenTypeSupported`, one warning per type). Pure parts (`ClassifyPresentFrameGen`,
-`NotAppliedWarning`, `PresentFrameNeedsStorage`) are tested in `tests/video_core/dlss_frame_gen.cpp`;
-`PresentNeedsPasses`, `SettingsNotApplied` and the replay `PassRecorder` in
-`tests/nvn/present_passes.cpp`; `PresentRectOf` in `tests/nvn/screenshot.cpp`.
+**Frame generation** (`nvn_frame_gen.{h,cpp}` `PresentFrameGen`, `nvn_fsr3_fi.{h,cpp}` `SinkFsr3Fi`):
+AMD FSR 3.1 frame interpolation, 2x: for each game frame one made frame, halfway between the previous
+picture and this one, is shown half a game frame before the real one. **A developer switch, not
+offered to users (2026-11-28):** on only with `EDEN_NVN_FRAME_GEN=1` (`Settings::NvnFrameGenFsr3()`);
+the `frame_gen` setting does not turn it on and is reported as not available
+(`FrameGenTypeSupported` is false for every type, warned about once). State when it was shelved, in
+a live test of Kirby Air Riders: a lot of smearing left (characters that move on their own have no
+motion vectors), the HUD still ghosted somewhat, and the audio distorted badly (the game ran below
+60 fps with it on). DLSS frame generation and Lossless Scaling are not implemented. The generator is one per context (`Context::Impl::FrameGenFsr3`, made
+with the context's allocator) and has two calls a game frame:
+- `Prepare` in `DrawContext::EvaluateDlss` right after the temporal upscaler (DLSS or FSR 3.1) ran,
+  also when it failed, whenever the scene depth is valid: depth, motion, motion scale, jitter, depth
+  direction and reset as the upscaler got them, and the camera of `SinkTemporal::Frame` (`depth_a`,
+  `depth_b`, the half field of view tangents; valid only when a camera block was accepted in that
+  scene frame). `present` is `impl.presents_recorded`.
+- `Generate` in `RecordPresent` after the picture and the final FSR are in the frame and before the
+  host overlay, every present while generation is on (also without a `Prepare`: it then returns
+  false and keeps its history right). The colour is the whole frame with the present rectangle (the
+  letterbox is copied, not interpolated); `reset` when the frame size, format or picture rectangle
+  changed or generation was just switched on; `frame_time_ms` is the wall time since the last present
+  (16.67 outside 0..100 ms). `presents_recorded` is counted after this point in `RecordPresent`, so
+  `Generate` sees the value the `Prepare` of the scene it shows got (a scene is evaluated in the
+  replay before the present that shows it). No HUD-less picture is passed yet.
+The overlay is then recorded on the real frame. When `Generate` made a frame, `GenerateFrames`
+acquires one more frame, `GenerateInto` copies `OutputImage()` into it (copy for equal formats, else
+a nearest 1:1 blit; left in GENERAL) and the overlay is recorded on it too, so the overlay is never
+interpolated. The embedder's overlay callback therefore runs twice for that game frame: in Kirby Air
+Riders' runtime each call is a complete UI frame drawn into the given framebuffer (its vertex buffers
+rotate over 8 slots, more than the frames in flight; input is consumed once), so the only effect is
+that its frame-time counter sees the doubled present rate. The one submission signals both frames'
+`render_ready`. The made frame carries `Frame::generated`: `EmuWindow::OnFrameDisplayed` (TAS input)
+still runs once per game frame. `ExecutePresent` asks `PlanHandOver`: the made frame is presented at once, the real
+frame with `Frame::not_before` = now + half the smoothed interval between real presents (exponential
+average, clamped to 2-25 ms, 8.33 ms for the first presents after a reset). Both carry
+`Frame::via_present_thread`: `PresentSubmitted` then starts the `VulkanPresent` thread once (if
+asynchronous presentation is off and the swapchain has the present timeline) and keeps using it, so
+the wait (`PresentManager::WaitNotBefore`, a high resolution sleep to about 1 ms before, then a CPU
+wait, holding only the swapchain lock) never stalls the replay. The display's refresh rate is not
+checked (one warning): with FIFO below about twice the game's rate the game slows down.
+`EDEN_NVN_FG_SHOW=generated` shows only the made frame of a present that made one (the real frame is
+discarded through `Frame::discard`: its `render_ready` is waited on, the frame recycled);
+`EDEN_NVN_FG_SHOW=real` makes frames but shows only the real ones. Every 600 presents with
+generation on, an `[nvn] fg:` line gives the presents, frames made, frames shown made/real, the
+average real interval and the made frames that had no extra frame to go into.
+
+*HUD-less picture* (`FrameGenHudMaskEnabled`, `EDEN_NVN_FG_HUD_MASK` 0/1, on by default; only with a
+camera layout that has `ui_layer`, Kirby Air Riders'): the game draws its HUD into a layer of its own
+(an 8-bit RGBA target whose alpha is the scene's transmittance, composited before the upscaling
+network), so no HUD-free picture exists at the output size. `TemporalBeforeDraw` takes as the HUD
+layer the colour 0 of a pass with an 8-bit RGBA format, the render rectangle's aspect ratio (within a
+pixel), at least 1280 wide and neither the render size nor the network image's size (both from the
+last temporal evaluation, `Impl::temporal_render_extent` / `temporal_network_extent`), at a blended
+draw: `Impl::fg_hud_layer` (weak) and the present of that draw. `RecordPresent` uses it only for that
+same present (the layer is redrawn incrementally and can hold an old HUD that is not on screen),
+makes it readable with `PrepareImages` as the window filter's source, and `Process` records
+`nvn_fg_hudless.comp` before `Generate`: the frame's colour, changed where the layer's alpha (minimum
+of five taps, the centre and +-1.5 frame pixels) is below 0.98 (c >= 0.15 ? c * 0.8 : c + 0.12, enough
+for AMD's "differs from the presented frame" test, which then takes those pixels from the real frame),
+written as RGBA16F and blitted into an image of the frame's format, given as
+`PresentInputs::hudless`. After the last present with a layer the picture is given for 60 more
+presents as a plain copy, so the generator (which resets when the HUD-less picture comes or goes)
+does not flip modes. Not for HDR10 PQ frames or non-UNORM frame formats (logged once).
+`EDEN_NVN_FG_DEBUG=hudmask` tints the mask red and copies the HUD-less picture into the real frame
+after `Generate` (the generator's own debug views are not reachable from here). One line when the
+layer is first found; the `[nvn] fg:` line adds the window's presents with a HUD layer and with a
+HUD-less picture.
 
 **`async_presentation`** already applies: `PresentManager` reads `Settings::async_presentation` when it
 is built and `PresentSubmitted` branches on it (the legacy `Present` path too). On, the replay thread
@@ -2237,6 +2276,25 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   not used (does not fit the output / never drawn scaled / stale / lacks guest bytes / image not created)
   and `twin, far-plane depth (<reason>)` when only the depth twin is missing. The prepass dispatches still
   run (cheap, unused).
+- **Temporal inputs** (`nvn_temporal.{h,cpp}`, `SinkTemporal`, `EDEN_NVN_DLSS_TEMPORAL`): the scene camera
+  read from the scene draws' camera block (known layouts, each accepted by its own checks), a Halton
+  viewport jitter on the scene draws and camera motion vectors (`host_shaders/nvn_dlss_motion.comp`:
+  the scene depth reprojected through the two view-projections). That motion is the camera's only: a
+  character the camera follows gets the motion of a static surface at its depth (Kirby Air Riders: 133
+  px predicted where the rider moves 8). A layout with `object_masks` (Kirby's) uses masks the game
+  draws: `TemporalBeforeDraw` records this present's passes with colour 0 RG16F or RGBA16F and a depth
+  attachment of that size (`Impl::temporal_mask_passes`, cleared with `pass_depth_of_color`, one entry
+  per target binding, its draw count and whether every draw had depth test and write off); the
+  evaluation keeps those with one such draw, the scene depth attached and the render rectangle's size,
+  the first RG16F one as mask A (the camera-followed rider and machine) and the first RGBA16F one as
+  mask B (all riders), transitions them to GENERAL with the other inputs, and the motion pass writes
+  zero motion where a mask's R is >= 0.5. `EDEN_NVN_TEMPORAL_OBJECT_MASK` = 0 off, 1 mask A, 2 both.
+  Unset: both while frame generation is on (the developer switch `EDEN_NVN_FRAME_GEN=1`), **off
+  otherwise**: with FSR 3.1 upscaling alone the masks made the player's rider come out garbled in a
+  race (zero motion tells the upscaler the history is valid, and the rider is not quite still on
+  screen), so they stay out of the upscaler's vectors until they can mark "no history" instead.
+  The first mask of each kind is logged (`object mask A found: texture ...`); the 600-frame
+  `dlss temporal:` line counts the evaluations that had each (`object mask A n B m`).
 
 ## The game's own DLSS (`Op::EvaluateDlss`, `nvn_upscale.cpp`, `core/hle/nvn/functions_dlss.cpp`)
 

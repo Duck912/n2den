@@ -21,6 +21,10 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/nvn_bc_copy.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvn_counter.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvn_dlss_motion.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvn_fg_hudless.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvn_fsr3_fi_copy.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvn_fsr3_fi_debug.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nvn_fsr3_fi_finish.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvn_srgb_decode.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvn_mesh_indirect.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/nvn_vertex_stage.comp
@@ -288,6 +292,121 @@ foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
     )
     set(SHADER_HEADERS ${SHADER_HEADERS} ${FSR3_HEADER_FILE})
 endforeach()
+endforeach()
+
+# AMD FSR 3.1 frame generation (externals/FidelityFX-SDK, unmodified, SDK v1.1.4): the frame
+# interpolation and optical flow pass files (not the debug view), for nvn_fsr3_fi.cpp. One option
+# set: render-size motion vectors that do not contain the jitter. The depth direction matters to
+# three passes only (the nearest-depth dilation, the atomic min / max of the reconstructed depths
+# and the disocclusion test), which are compiled twice like the upscaler's ("_zfwd": forward
+# depth). The single-pass downsamplers keep their quad operations: the flow search needs subgroup
+# arithmetic anyway, so a device without them cannot run frame generation at all.
+set(FSR3_FI_PASS_DIR ${CMAKE_SOURCE_DIR}/externals/FidelityFX-SDK/shaders/frameinterpolation)
+set(FSR3_OF_PASS_DIR ${CMAKE_SOURCE_DIR}/externals/FidelityFX-SDK/shaders/opticalflow)
+file(GLOB FSR3_FI_GPU_FILES ${FSR3_GPU_DIR}/*.h ${FSR3_GPU_DIR}/spd/*.h
+     ${FSR3_GPU_DIR}/frameinterpolation/*.h)
+file(GLOB FSR3_OF_GPU_FILES ${FSR3_GPU_DIR}/*.h ${FSR3_GPU_DIR}/spd/*.h
+     ${FSR3_GPU_DIR}/opticalflow/*.h)
+set(FSR3_FI_FLAGS
+    -DFFX_GPU=1
+    -DFFX_GLSL=1
+    -DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1
+    -DFFX_FRAMEINTERPOLATION_OPTION_JITTERED_MOTION_VECTORS=0
+)
+set(FSR3_OF_FLAGS
+    -DFFX_GPU=1
+    -DFFX_GLSL=1
+)
+# name | pass file (ffx_frameinterpolation_<file>.glsl) | inverted depth
+set(FSR3_FI_VARIANTS
+    "reconstruct_and_dilate|reconstruct_and_dilate_pass|1"
+    "reconstruct_and_dilate_zfwd|reconstruct_and_dilate_pass|0"
+    "setup|setup_pass|1"
+    "reconstruct_previous_depth|reconstruct_previous_depth_pass|1"
+    "reconstruct_previous_depth_zfwd|reconstruct_previous_depth_pass|0"
+    "game_motion_vector_field|game_motion_vector_field_pass|1"
+    "game_vector_field_inpainting_pyramid|compute_game_vector_field_inpainting_pyramid_pass|1"
+    "optical_flow_vector_field|optical_flow_vector_field_pass|1"
+    "disocclusion_mask|disocclusion_mask_pass|1"
+    "disocclusion_mask_zfwd|disocclusion_mask_pass|0"
+    "interpolate|pass|1"
+    "inpainting_pyramid|compute_inpainting_pyramid_pass|1"
+    "inpainting|inpainting_pass|1"
+)
+foreach(VARIANT IN ITEMS ${FSR3_FI_VARIANTS})
+    string(REPLACE "|" ";" VARIANT_PARTS "${VARIANT}")
+    list(GET VARIANT_PARTS 0 FSR3_FI_NAME)
+    list(GET VARIANT_PARTS 1 FSR3_FI_PASS)
+    list(GET VARIANT_PARTS 2 FSR3_FI_INVERTED)
+    set(FSR3_FI_SOURCE ${FSR3_FI_PASS_DIR}/ffx_frameinterpolation_${FSR3_FI_PASS}.glsl)
+    string(TOUPPER fsr3_fi_${FSR3_FI_NAME}_comp_spv FSR3_FI_VARIABLE_NAME)
+    set(FSR3_FI_HEADER_FILE ${SHADER_DIR}/fsr3_fi_${FSR3_FI_NAME}_comp_spv.h)
+    add_custom_command(
+        OUTPUT
+            ${FSR3_FI_HEADER_FILE}
+        COMMAND
+            ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -S comp -I"${FSR3_GPU_DIR}"
+            -I"${FSR3_GPU_DIR}/frameinterpolation" ${FSR3_FI_FLAGS}
+            -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=${FSR3_FI_INVERTED}
+            --variable-name ${FSR3_FI_VARIABLE_NAME} -o ${FSR3_FI_HEADER_FILE} ${FSR3_FI_SOURCE}
+            --target-env ${SPIR_V_VERSION}
+        MAIN_DEPENDENCY
+            ${FSR3_FI_SOURCE}
+        DEPENDS
+            ${FSR3_FI_GPU_FILES}
+    )
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${FSR3_FI_HEADER_FILE})
+endforeach()
+# nvn_fsr3_fi.cpp's EDEN_NVN_FG_DEBUG=probe: our own debug pass over AMD's frame interpolation
+# headers, compiled exactly like the interpolation pass.
+set(FSR3_FI_PROBE_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/nvn_fsr3_fi_probe.comp)
+set(FSR3_FI_PROBE_HEADER ${SHADER_DIR}/nvn_fsr3_fi_probe_comp_spv.h)
+add_custom_command(
+    OUTPUT
+        ${FSR3_FI_PROBE_HEADER}
+    COMMAND
+        ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -S comp -I"${FSR3_GPU_DIR}"
+        -I"${FSR3_GPU_DIR}/frameinterpolation" ${FSR3_FI_FLAGS}
+        -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1
+        --variable-name NVN_FSR3_FI_PROBE_COMP_SPV -o ${FSR3_FI_PROBE_HEADER}
+        ${FSR3_FI_PROBE_SOURCE} --target-env ${SPIR_V_VERSION}
+    MAIN_DEPENDENCY
+        ${FSR3_FI_PROBE_SOURCE}
+    DEPENDS
+        ${FSR3_FI_GPU_FILES}
+)
+set(SHADER_HEADERS ${SHADER_HEADERS} ${FSR3_FI_PROBE_HEADER})
+# name | pass file (ffx_opticalflow_<file>.glsl)
+set(FSR3_OF_VARIANTS
+    "prepare_luma|prepare_luma_pass"
+    "luminance_pyramid|compute_luminance_pyramid_pass"
+    "generate_scd_histogram|generate_scd_histogram_pass"
+    "compute_scd_divergence|compute_scd_divergence_pass"
+    "compute_optical_flow_v5|compute_optical_flow_advanced_pass_v5"
+    "filter_optical_flow_v5|filter_optical_flow_pass_v5"
+    "scale_optical_flow_v5|scale_optical_flow_advanced_pass_v5"
+)
+foreach(VARIANT IN ITEMS ${FSR3_OF_VARIANTS})
+    string(REPLACE "|" ";" VARIANT_PARTS "${VARIANT}")
+    list(GET VARIANT_PARTS 0 FSR3_OF_NAME)
+    list(GET VARIANT_PARTS 1 FSR3_OF_PASS)
+    set(FSR3_OF_SOURCE ${FSR3_OF_PASS_DIR}/ffx_opticalflow_${FSR3_OF_PASS}.glsl)
+    string(TOUPPER fsr3_of_${FSR3_OF_NAME}_comp_spv FSR3_OF_VARIABLE_NAME)
+    set(FSR3_OF_HEADER_FILE ${SHADER_DIR}/fsr3_of_${FSR3_OF_NAME}_comp_spv.h)
+    add_custom_command(
+        OUTPUT
+            ${FSR3_OF_HEADER_FILE}
+        COMMAND
+            ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -S comp -I"${FSR3_GPU_DIR}"
+            -I"${FSR3_GPU_DIR}/opticalflow" ${FSR3_OF_FLAGS}
+            --variable-name ${FSR3_OF_VARIABLE_NAME} -o ${FSR3_OF_HEADER_FILE} ${FSR3_OF_SOURCE}
+            --target-env ${SPIR_V_VERSION}
+        MAIN_DEPENDENCY
+            ${FSR3_OF_SOURCE}
+        DEPENDS
+            ${FSR3_OF_GPU_FILES}
+    )
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${FSR3_OF_HEADER_FILE})
 endforeach()
 
 foreach(FILEPATH IN ITEMS ${FIDELITYFX_FILES})

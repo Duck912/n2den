@@ -828,8 +828,23 @@ bool NvnDlssTemporalRequested() {
     }
     // FSR 3.1 always asks for them: without motion vectors and jitter it smears everything that
     // moves (seen in Kirby Air Riders), where DLSS only loses detail.
-    return NvnSinkFsr3() || (values.nvn_dlss_temporal.GetValue() &&
-                             values.nvn_upscaler.GetValue() == NvnUpscaler::Dlss);
+    // Frame generation needs the camera motion vectors too, whichever temporal upscaler runs.
+    return NvnSinkFsr3() || NvnFrameGenFsr3() ||
+           (values.nvn_dlss_temporal.GetValue() &&
+            values.nvn_upscaler.GetValue() == NvnUpscaler::Dlss);
+}
+
+bool NvnFrameGenFsr3() {
+    static const std::optional<bool> environment = NvnEnvironmentSwitch("EDEN_NVN_FRAME_GEN");
+    if (environment.has_value()) {
+        return *environment;
+    }
+    // A developer switch only (2026-11-28): not good enough to offer yet. In a live test of Kirby
+    // Air Riders there was still a lot of smearing, the HUD still ghosted somewhat and the audio
+    // distorted badly (the logs of the test boots show the game below 60 fps with it on). The
+    // frame_gen setting does not turn it on: NVN-HLE reports that setting as not available
+    // (nvn_features.h).
+    return false;
 }
 
 bool NvnBilinearUpscale() {

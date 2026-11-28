@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: Copyright 2026 n2den contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// NVN HLE (Vulkan::Nvn::SinkFsr3Fi): copies a rectangle of the scene depth or of the motion
+// vectors to texel (0, 0) of the frame generation's own image. AMD's passes read their inputs
+// from the image's corner, and a depth image cannot be copied into a colour one by a transfer.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D source;
+// R32F (depth) or RG16F (motion): written without a format qualifier.
+layout(binding = 1) writeonly uniform image2D destination;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 offset;
+    uvec2 size;
+} pc;
+
+void main() {
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.size))) {
+        return;
+    }
+    const vec4 value = texelFetch(source, ivec2(pixel) + pc.offset, 0);
+    imageStore(destination, ivec2(pixel), value);
+}

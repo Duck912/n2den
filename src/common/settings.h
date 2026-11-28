@@ -1190,8 +1190,13 @@ struct NvnHleChoice {
 [[nodiscard]] bool NvnReplaceSameSizeNetwork();
 // DLSS temporal inputs (jitter, camera motion vectors) are asked for: EDEN_NVN_DLSS_TEMPORAL ("1"
 // on, anything else off), else nvn_dlss_temporal while nvn_upscaler == Dlss, and always with
-// NvnSinkFsr3(). They also need NvnSinkTemporalUpscaler().
+// NvnSinkFsr3() and with NvnFrameGenFsr3(). They also need NvnSinkTemporalUpscaler().
 [[nodiscard]] bool NvnDlssTemporalRequested();
+// The sink generates frames with AMD FSR 3.1 frame interpolation (nvn_fsr3_fi.h). A developer
+// switch, not an option for users yet: only EDEN_NVN_FRAME_GEN ("1" on, anything else off) turns
+// it on; the frame_gen setting does not. It needs the scene's depth and motion, so it also needs
+// NvnSinkTemporalUpscaler().
+[[nodiscard]] bool NvnFrameGenFsr3();
 // A replaced network that enlarges the picture is written by a plain bilinear blit instead of
 // FSR 1: nvn_upscaler == Copy (no variable of its own; EDEN_NVN_DLSS=1 still makes DLSS write it).
 [[nodiscard]] bool NvnBilinearUpscale();

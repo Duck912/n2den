@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: Copyright 2026 n2den contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The expressions in main() quote computeInterpolatedColor() of AMD's
+// ffx_frameinterpolation.h (FidelityFX SDK v1.1.4), under this notice:
+//
+// Copyright (C) 2024 Advanced Micro Devices, Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files(the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions :
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+
+// NVN HLE (Vulkan::Nvn::SinkFsr3Fi, EDEN_NVN_FG_DEBUG=probe): the interpolation pass's own
+// decisions, evaluated through AMD's unmodified headers with the interpolation pass's bindings
+// (ffx_frameinterpolation_pass.glsl) and written as a 2x2 mosaic into binding 9 (a debug image)
+// instead of the frame. Each quadrant shows the whole display at half size:
+//  top left:     R, G = the disocclusion mask as the pass samples it; B = 1 where both binarised
+//                factors (FFX_EQUAL(saturate(mask), 1)) are 1
+//  top right:    R = gameMv.bPosOutside, G = gameMv.bNegOutside, B = gameMv.bValid
+//  bottom left:  left half gameMv.fMotionVector, right half ofMv.fMotionVector, 0.5 + v * 2
+//  bottom right: R = previous game sample's bilinear weight sum, G = current's, B = the
+//                inpainting weight computeInterpolatedColor() leaves
+// NaN or infinity: magenta.
+
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_GAME_MOTION_VECTOR_FIELD_X              0
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_GAME_MOTION_VECTOR_FIELD_Y              1
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_OPTICAL_FLOW_MOTION_VECTOR_FIELD_X      2
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_OPTICAL_FLOW_MOTION_VECTOR_FIELD_Y      3
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_PREVIOUS_INTERPOLATION_SOURCE           4
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_CURRENT_INTERPOLATION_SOURCE            5
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_DISOCCLUSION_MASK                       6
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_INPAINTING_PYRAMID                      7
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_COUNTERS                                8
+
+#define FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT                                  9
+
+#define FFX_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION                       10
+
+#include "frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h"
+#include "frameinterpolation/ffx_frameinterpolation_common.h"
+#include "frameinterpolation/ffx_frameinterpolation.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+FfxFloat32x3 Shown(FfxFloat32x3 value) {
+    if (any(isnan(value)) || any(isinf(value))) {
+        return FfxFloat32x3(1.0, 0.0, 1.0);
+    }
+    return value;
+}
+
+void main() {
+    const FfxInt32x2 iPxOut = FfxInt32x2(gl_GlobalInvocationID.xy);
+    const FfxInt32x2 iSize = DisplaySize();
+    if (any(greaterThanEqual(iPxOut, iSize))) {
+        return;
+    }
+    const FfxInt32x2 iHalf = iSize / 2;
+    const FfxBoolean bRight = iPxOut.x >= iHalf.x;
+    const FfxBoolean bBottom = iPxOut.y >= iHalf.y;
+    const FfxInt32x2 iInQuadrant = iPxOut - FfxInt32x2(bRight ? iHalf.x : 0, bBottom ? iHalf.y : 0);
+    // The bottom left quadrant is two half-width views of the whole display.
+    const FfxBoolean bSplit = bBottom && !bRight;
+    const FfxBoolean bSecondHalf = bSplit && iInQuadrant.x >= iHalf.x / 2;
+    FfxInt32x2 iPxPos;
+    if (bSplit) {
+        const FfxInt32 x = bSecondHalf ? iInQuadrant.x - iHalf.x / 2 : iInQuadrant.x;
+        iPxPos = FfxInt32x2(x * 4, iInQuadrant.y * 2);
+    } else {
+        iPxPos = iInQuadrant * 2;
+    }
+    iPxPos = clamp(iPxPos, FfxInt32x2(0), iSize - 1);
+
+    // computeInterpolatedColor(), as far as its decisions.
+    const FfxFloat32x2 fUvInInterpolationRect = (FfxFloat32x2(iPxPos - InterpolationRectBase()) + 0.5f) / InterpolationRectSize();
+    const FfxFloat32x2 fUvInScreenSpace       = (FfxFloat32x2(iPxPos) + 0.5f) / DisplaySize();
+    const FfxFloat32x2 fLrUvInInterpolationRect = fUvInInterpolationRect * (FfxFloat32x2(RenderSize()) / GetMaxRenderSize());
+    const FfxFloat32x2 fUvLetterBoxScale = FfxFloat32x2(InterpolationRectSize()) / DisplaySize();
+
+    VectorFieldEntry gameMv;
+    LoadInpaintedGameFieldMv(fUvInInterpolationRect, gameMv);
+    VectorFieldEntry ofMv;
+    SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
+
+    const FfxFloat32x2 fMask = SampleDisocclusionMask(fLrUvInInterpolationRect).xy;
+    FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(fMask), FfxFloat32x2(1.0, 1.0)));
+    const FfxFloat32 fBothMaskFactors = fDisocclusionFactor.x * fDisocclusionFactor.y;
+
+    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+
+    FfxFloat32 fInPaintingWeight = 0.0f;
+    fDisocclusionFactor.x *= FfxFloat32(!gameMv.bPosOutside);
+    fDisocclusionFactor.y *= FfxFloat32(!gameMv.bNegOutside);
+    updateInPaintingWeight(fInPaintingWeight, FfxFloat32(length(fDisocclusionFactor) <= FFX_FRAMEINTERPOLATION_EPSILON));
+    if (fPrevColorGame.fBilinearWeightSum == 0 && fCurrColorGame.fBilinearWeightSum == 0)
+    {
+        fInPaintingWeight = 1.0f;
+    }
+
+    FfxFloat32x3 fShown;
+    if (!bBottom && !bRight) {
+        fShown = Shown(FfxFloat32x3(fMask, fBothMaskFactors));
+    } else if (!bBottom) {
+        fShown = FfxFloat32x3(FfxFloat32(gameMv.bPosOutside), FfxFloat32(gameMv.bNegOutside),
+                              FfxFloat32(gameMv.bValid));
+    } else if (!bRight) {
+        const FfxFloat32x2 fVector = bSecondHalf ? ofMv.fMotionVector : gameMv.fMotionVector;
+        fShown = Shown(FfxFloat32x3(0.5 + fVector * 2.0, 0.5));
+    } else {
+        fShown = Shown(FfxFloat32x3(fPrevColorGame.fBilinearWeightSum,
+                                    fCurrColorGame.fBilinearWeightSum, fInPaintingWeight));
+    }
+    StoreFrameinterpolationOutput(iPxOut, FfxFloat32x4(fShown, 1.0));
+}

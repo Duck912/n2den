@@ -77,6 +77,34 @@ namespace {
     return enabled;
 }
 
+/// EDEN_NVN_TEMPORAL_OBJECT_MASK=0|1|2: object masks off, mask A only, both. Unset: both while
+/// frame generation is on (the developer switch), off otherwise. Zero motion on a character is
+/// what frame interpolation wants for the camera-followed rider, but an upscaler that keeps a
+/// history takes it as "the history is valid here": with the masks on and FSR 3.1 upscaling alone
+/// the player's rider came out garbled in a race (window grab, 2026-11-28), where the static-world
+/// vectors (wrong by 100+ px there) made FSR drop the history and show a clean rider. The masks
+/// stay out of the upscaler's vectors until they can mark such pixels as "no history" instead.
+[[nodiscard]] u32 ObjectMaskSetting() {
+    static const u32 mode = [] {
+        const char* const value = EnvValue("EDEN_NVN_TEMPORAL_OBJECT_MASK");
+        if (value == nullptr) {
+            return Settings::NvnFrameGenFsr3() ? 2u : 0u;
+        }
+        if (value[0] < '0' || value[0] > '2' || value[1] != '\0') {
+            LOG_WARNING(Render_Vulkan,
+                        "[nvn] dlss temporal: EDEN_NVN_TEMPORAL_OBJECT_MASK={} is not 0, 1 or 2: 2",
+                        value);
+            return 2u;
+        }
+        const u32 parsed = static_cast<u32>(value[0] - '0');
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] dlss temporal: object masks {} (EDEN_NVN_TEMPORAL_OBJECT_MASK)",
+                 parsed == 0 ? "off" : parsed == 1 ? "A only" : "A and B");
+        return parsed;
+    }();
+    return mode;
+}
+
 /// EDEN_NVN_DLSS_JITTER_SIGN=x,y: +1 / -1 per axis on the jitter DLSS is told ("1,1" default).
 [[nodiscard]] std::array<f32, 2> JitterSign() {
     static const std::array<f32, 2> sign = [] {
@@ -191,6 +219,30 @@ namespace {
     return depth_min + (static_cast<f64>(depth_max) - depth_min) * t;
 }
 
+/// Frame generation's camera (SinkTemporal::Frame::depth_a ...) from projection p (row major, w
+/// row (0, 0, -1, 0)). The stored depth is linear in 1 / v (v = -view_z), so its values at two
+/// distances give a and b exactly: s(1) = a + b, s(2) = a + b / 2.
+void SetFrameGenCamera(const std::array<f32, 16>& p, u32 depth_mode, f32 depth_min,
+                       f32 depth_max, SinkTemporal::Frame& frame) {
+    const f64 at_one = StoredDepth(p, depth_mode, depth_min, depth_max, -1.0);
+    const f64 at_two = StoredDepth(p, depth_mode, depth_min, depth_max, -2.0);
+    const f64 b = 2.0 * (at_one - at_two);
+    const f64 a = at_one - b;
+    if (p[0] == 0.0f || p[5] == 0.0f || !std::isfinite(a) || !std::isfinite(b) || b == 0.0) {
+        return;
+    }
+    const f64 tan_x = 1.0 / std::abs(static_cast<f64>(p[0]));
+    const f64 tan_y = 1.0 / std::abs(static_cast<f64>(p[5]));
+    if (!std::isfinite(tan_x) || !std::isfinite(tan_y)) {
+        return;
+    }
+    frame.depth_a = static_cast<f32>(a);
+    frame.depth_b = static_cast<f32>(b);
+    frame.tan_half_fov_x = static_cast<f32>(tan_x);
+    frame.tan_half_fov_y = static_cast<f32>(tan_y);
+    frame.camera_valid = true;
+}
+
 /// The push constant block of nvn_dlss_motion.comp.
 struct MotionConstants {
     std::array<f32, 16> reproject; ///< column major (GLSL mat4)
@@ -204,6 +256,13 @@ struct MotionConstants {
 static_assert(sizeof(MotionConstants) == 100);
 
 constexpr VkFormat MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT;
+/// Push descriptors of the motion pass: depth, motion, object masks A and B.
+constexpr u32 MOTION_BINDINGS = 4;
+/// MotionConstants::flags bits.
+constexpr u32 MOTION_FLAG_GL_DEPTH = 1u;
+constexpr u32 MOTION_FLAG_DEBUG_VIEW = 2u;
+constexpr u32 MOTION_FLAG_MASK_A = 4u;
+constexpr u32 MOTION_FLAG_MASK_B = 8u;
 /// (transfer source: EDEN_NVN_DLSS_DEBUG=motion blits it into the network's output)
 constexpr VkImageUsageFlags MOTION_USAGE =
     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -380,6 +439,19 @@ SinkTemporal::SceneDraw SinkTemporal::OnSceneDraw(u64 present, VkExtent2D extent
     return out;
 }
 
+u32 SinkTemporal::ObjectMaskMode() {
+    if (!MotionEnabled()) {
+        return 0;
+    }
+    const std::scoped_lock lock{mutex};
+    return object_masks ? ObjectMaskSetting() : 0;
+}
+
+bool SinkTemporal::UiLayer() {
+    const std::scoped_lock lock{mutex};
+    return ui_layer;
+}
+
 void SinkTemporal::Reject(const char* why, u32 a, u32 b, u32 c, u32 d) {
     if (reject_logged) {
         return;
@@ -403,22 +475,28 @@ void SinkTemporal::OfferCamera(u64 present, const std::function<std::optional<u3
     // id): the checks first (6 words), the matrices only for a block that passes them.
     //  - Ocarina of Time (Longshot's layout): view-projection +0x30, projection +0x70 (w row
     //    +0xa0), target size +0x120.
-    //  - Kirby Air Riders: view 3x4 +0x30, projection +0x60 (w row +0x90), target size +0x1e0;
-    //    its view-projection at +0xe0 has no translation (camera-relative), so the full one is
-    //    made here as projection * view.
+    //  - Kirby Air Riders: the camera's world matrix (3x4) +0x30, projection +0x60 (w row +0x90),
+    //    target size +0x1e0; its view-projection at +0xe0 has no translation (camera-relative),
+    //    so the full one is made here as projection * inverse(world matrix).
     struct Layout {
         const char* name;
         u32 w_row;
         u32 size;
         u32 projection;
         u32 view_projection; ///< 0: none, made from `view`
-        u32 view;            ///< 3 rows of 4 (rotation, translation)
+        u32 view;            ///< the camera's world matrix, 3 rows of 4: the view is its inverse
+        /// The game draws object masks the evaluation can find (ObjectMaskMode): Kirby Air
+        /// Riders' rider masks, an RG16F and an RGBA16F full-screen pass with the scene depth.
+        bool object_masks;
+        /// The game draws its HUD into a layer of its own whose alpha is the scene's
+        /// transmittance (Kirby Air Riders): frame generation may look for it (UiLayer).
+        bool ui_layer;
     };
     static constexpr std::array<Layout, 2> LAYOUTS{{
         {"view-projection +0x30, projection +0x70, w row +0xa0, target size +0x120", 0xa0, 0x120,
-         0x70, 0x30, 0},
+         0x70, 0x30, 0, false, false},
         {"view 3x4 +0x30, projection +0x60, w row +0x90, target size +0x1e0", 0x90, 0x1e0, 0x60, 0,
-         0x30},
+         0x30, true, true},
     }};
     const Layout* layout = nullptr;
     std::array<u32, 4> w_row{};
@@ -480,23 +558,52 @@ void SinkTemporal::OfferCamera(u64 present, const std::function<std::optional<u3
             found.view_projection[i] = as_float(*word);
         }
     } else {
-        std::array<f32, 16> view{};
-        view[15] = 1.0f;
+        // The block's 3x4 is the camera's world matrix (its axes and position: camera space to
+        // world), not the view: the view is its inverse. Measured 2026-11-28 on dumped frame
+        // pairs of Kirby Air Riders: with the inverse the reprojected depth matches the motion
+        // between the two pictures to about 2 px, with the matrix taken as the view it is off by
+        // 40 to 60 px in a race.
+        std::array<f64, 12> world{};
         for (u32 i = 0; i < 12; ++i) {
             const std::optional<u32> word = read(layout->view + i * 4);
             if (!word) {
                 const std::scoped_lock lock{mutex};
-                Reject("the view matrix is unreadable");
+                Reject("the camera's world matrix is unreadable");
                 return;
             }
-            view[i] = as_float(*word);
+            world[i] = static_cast<f64>(as_float(*word));
+        }
+        // [R | t]^-1 = [R^-1 | -R^-1 t], R^-1 by cofactors (R need not be orthonormal).
+        const auto r = [&](u32 row, u32 column) { return world[row * 4 + column]; };
+        const f64 det = r(0, 0) * (r(1, 1) * r(2, 2) - r(1, 2) * r(2, 1)) -
+                        r(0, 1) * (r(1, 0) * r(2, 2) - r(1, 2) * r(2, 0)) +
+                        r(0, 2) * (r(1, 0) * r(2, 1) - r(1, 1) * r(2, 0));
+        if (!std::isfinite(det) || std::abs(det) < 1.0e-12) {
+            const std::scoped_lock lock{mutex};
+            Reject("the camera's world matrix cannot be inverted");
+            return;
+        }
+        std::array<f64, 16> view{};
+        view[15] = 1.0;
+        for (u32 row = 0; row < 3; ++row) {
+            for (u32 column = 0; column < 3; ++column) {
+                // inverse(row, column) = cofactor(column, row) / det
+                const u32 a = (column + 1) % 3;
+                const u32 b = (column + 2) % 3;
+                const u32 c = (row + 1) % 3;
+                const u32 d = (row + 2) % 3;
+                view[row * 4 + column] = (r(a, c) * r(b, d) - r(a, d) * r(b, c)) / det;
+            }
+        }
+        for (u32 row = 0; row < 3; ++row) {
+            view[row * 4 + 3] = -(view[row * 4 + 0] * world[3] + view[row * 4 + 1] * world[7] +
+                                  view[row * 4 + 2] * world[11]);
         }
         for (u32 row = 0; row < 4; ++row) {
             for (u32 column = 0; column < 4; ++column) {
                 f64 sum = 0.0;
                 for (u32 k = 0; k < 4; ++k) {
-                    sum += static_cast<f64>(found.projection[row * 4 + k]) *
-                           static_cast<f64>(view[k * 4 + column]);
+                    sum += static_cast<f64>(found.projection[row * 4 + k]) * view[k * 4 + column];
                 }
                 found.view_projection[row * 4 + column] = static_cast<f32>(sum);
             }
@@ -535,6 +642,8 @@ void SinkTemporal::OfferCamera(u64 present, const std::function<std::optional<u3
     camera_address = binding_address;
     depth_inverted = inverted;
     depth_inverted_known = true;
+    object_masks = layout->object_masks;
+    ui_layer = layout->ui_layer;
     if (!camera_logged) {
         camera_logged = true;
         // An OpenGL-style projection: P22 = -(f + n) / (f - n), P23 = -2fn / (f - n).
@@ -559,7 +668,7 @@ bool SinkTemporal::EnsureMotionPass(const Device& device) {
     if (motion_failed) {
         return false;
     }
-    if (!device.IsKhrPushDescriptorSupported() || device.MaxPushDescriptors() < 2 ||
+    if (!device.IsKhrPushDescriptorSupported() || device.MaxPushDescriptors() < MOTION_BINDINGS ||
         !device.IsStorageImageExtendedFormatsSupported()) {
         motion_failed = true;
         LOG_WARNING(Render_Vulkan,
@@ -571,7 +680,8 @@ bool SinkTemporal::EnsureMotionPass(const Device& device) {
     try {
         auto pass = std::make_shared<MotionPass>();
         const vk::Device& logical = device.GetLogical();
-        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
+        // 0 scene depth, 1 the motion image, 2 / 3 object masks A / B (nvn_dlss_motion.comp).
+        const std::array<VkDescriptorSetLayoutBinding, MOTION_BINDINGS> bindings{{
             {
                 .binding = 0,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -582,6 +692,20 @@ bool SinkTemporal::EnsureMotionPass(const Device& device) {
             {
                 .binding = 1,
                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .pImmutableSamplers = nullptr,
+            },
+            {
+                .binding = 2,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .pImmutableSamplers = nullptr,
+            },
+            {
+                .binding = 3,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 .descriptorCount = 1,
                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
                 .pImmutableSamplers = nullptr,
@@ -730,10 +854,31 @@ SinkTemporal::Frame SinkTemporal::BeginEvaluation(const Device& device, MemoryAl
                                                   const SinkDlss::Image& depth, VkExtent2D render,
                                                   VkExtent2D output, VkExtent2D color_image,
                                                   const void* owner,
-                                                  std::vector<std::shared_ptr<void>>& keepalive) {
+                                                  std::vector<std::shared_ptr<void>>& keepalive,
+                                                  const ObjectMasks& masks) {
     const std::scoped_lock lock{mutex};
     Frame frame;
     evaluated_present = present;
+    // The object masks the caller found (only with ObjectMaskMode != 0): counted, the first of
+    // each kind logged.
+    const auto note_mask = [](const ObjectMask& mask, const char* name, bool& logged,
+                              u64& window) {
+        if (!mask.image.Valid()) {
+            return;
+        }
+        ++window;
+        if (!logged) {
+            logged = true;
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] dlss temporal: object mask {} found: texture {:#x}, format {}, {}x{} "
+                     "(a single full-screen draw with the scene depth attached); zero motion "
+                     "where it is set",
+                     name, mask.serial, static_cast<u32>(mask.image.format), mask.image.width,
+                     mask.image.height);
+        }
+    };
+    note_mask(masks.a, "A (camera-followed character)", mask_a_logged, window_mask_a);
+    note_mask(masks.b, "B (all characters)", mask_b_logged, window_mask_b);
     phases = Phases(render, output);
     // The jitter the scene draws of this present used, in render pixels: the drawn images are
     // the one DLSS reads (a rectangle of it), or a twin of another size it was not given.
@@ -747,6 +892,11 @@ SinkTemporal::Frame SinkTemporal::BeginEvaluation(const Device& device, MemoryAl
         window_jittered += jitter_draws;
     }
     bool camera_now = camera.valid && camera.epoch == epoch;
+    if (camera_now) {
+        // (before a held camera can stand in below: only a block accepted now counts)
+        SetFrameGenCamera(camera.projection, camera.depth_mode, camera.depth_min,
+                          camera.depth_max, frame);
+    }
     if (jitter_epoch != epoch) {
         ++window_no_scene; // no scene draw since the last evaluation
     } else if (MotionEnabled() && !camera_now && camera_attempt_epoch == epoch &&
@@ -797,7 +947,12 @@ SinkTemporal::Frame SinkTemporal::BeginEvaluation(const Device& device, MemoryAl
             constants.origin = {static_cast<s32>(depth.x), static_cast<s32>(depth.y)};
             constants.depth_min = camera.depth_min;
             constants.depth_scale = 1.0f / (camera.depth_max - camera.depth_min);
-            constants.flags = (camera.depth_mode == 0 ? 1u : 0u) | (DebugMotionView() ? 2u : 0u);
+            const bool mask_a = masks.a.image.Valid();
+            const bool mask_b = masks.b.image.Valid();
+            constants.flags = (camera.depth_mode == 0 ? MOTION_FLAG_GL_DEPTH : 0u) |
+                              (DebugMotionView() ? MOTION_FLAG_DEBUG_VIEW : 0u) |
+                              (mask_a ? MOTION_FLAG_MASK_A : 0u) |
+                              (mask_b ? MOTION_FLAG_MASK_B : 0u);
             // (the previous evaluation's DLSS read it: an execution dependency suffices, the
             // contents are rewritten whole)
             cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -824,7 +979,18 @@ SinkTemporal::Frame SinkTemporal::BeginEvaluation(const Device& device, MemoryAl
                 .imageView = image.view,
                 .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
             };
-            const std::array<VkWriteDescriptorSet, 2> writes{{
+            // An absent mask binds the scene depth (valid, never read: its flag bit is clear).
+            const VkDescriptorImageInfo mask_a_info{
+                .sampler = *motion->sampler,
+                .imageView = mask_a ? masks.a.image.view : depth.view,
+                .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            const VkDescriptorImageInfo mask_b_info{
+                .sampler = *motion->sampler,
+                .imageView = mask_b ? masks.b.image.view : depth.view,
+                .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            const std::array<VkWriteDescriptorSet, MOTION_BINDINGS> writes{{
                 {
                     .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                     .pNext = nullptr,
@@ -846,6 +1012,30 @@ SinkTemporal::Frame SinkTemporal::BeginEvaluation(const Device& device, MemoryAl
                     .descriptorCount = 1,
                     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     .pImageInfo = &motion_info,
+                    .pBufferInfo = nullptr,
+                    .pTexelBufferView = nullptr,
+                },
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .pNext = nullptr,
+                    .dstSet = VK_NULL_HANDLE,
+                    .dstBinding = 2,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    .pImageInfo = &mask_a_info,
+                    .pBufferInfo = nullptr,
+                    .pTexelBufferView = nullptr,
+                },
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .pNext = nullptr,
+                    .dstSet = VK_NULL_HANDLE,
+                    .dstBinding = 3,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    .pImageInfo = &mask_b_info,
                     .pBufferInfo = nullptr,
                     .pTexelBufferView = nullptr,
                 },
@@ -930,13 +1120,14 @@ void SinkTemporal::EndEvaluation(u64 present, bool evaluated, u64 depth_serial, 
                  "resets {} (depth-tested scene draws not jittered/frame "
                  "{:.1f}, jitter phases {}; last {}: camera held {}, no scene draws {}, camera "
                  "cap hit {}, scene drawn in an earlier present {}, scene draws in the network's "
-                 "present after it/frame {:.1f}, not evaluated {})",
+                 "present after it/frame {:.1f}, not evaluated {}, object mask A {} B {})",
                  frames, 100.0 * static_cast<f64>(window_camera) / window_frames,
                  static_cast<f64>(window_jittered) / window_frames,
                  static_cast<f64>(window_copy_pass) / window_frames, motion_passes, resets,
                  static_cast<f64>(window_skipped) / window_frames, phases, window_frames,
                  window_held, window_no_scene, window_cap_hit, window_earlier_present,
-                 static_cast<f64>(window_after_network) / window_frames, window_not_evaluated);
+                 static_cast<f64>(window_after_network) / window_frames, window_not_evaluated,
+                 window_mask_a, window_mask_b);
         window_frames = 0;
         window_camera = 0;
         window_jittered = 0;
@@ -948,6 +1139,8 @@ void SinkTemporal::EndEvaluation(u64 present, bool evaluated, u64 depth_serial, 
         window_after_network = 0;
         window_not_evaluated = 0;
         window_copy_pass = 0;
+        window_mask_a = 0;
+        window_mask_b = 0;
     }
 }
 

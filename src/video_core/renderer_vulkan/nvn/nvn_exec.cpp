@@ -6913,37 +6913,19 @@ void Recorder::GenerateFrames(size_t count, const Frame& frame, std::vector<Fram
     for (size_t generation = 0; generation < count; ++generation) {
         Frame* extra = impl.present_target->AcquireFrame();
         if (extra->width != frame.width || extra->height != frame.height ||
-            extra->format != frame.format || !extra->storage_view) {
-            // The window changed size between the two acquisitions: the chain's output does not
-            // fit this frame. The next present generates again at the new size.
+            extra->format != frame.format) {
+            // The window changed size between the two acquisitions: the made frame does not fit
+            // this frame. The next present generates again at the new size.
             impl.present_target->ReleaseFrame(extra);
+            impl.present_frame_gen->NoteAcquireFailed();
             break;
         }
         generated.push_back(extra);
+        extra->generated = true;
         // The generated picture is shown through the same output pass as the real one.
         extra->source_encoding = frame.source_encoding;
-        // The generated picture overwrites every texel; the frame's contents (an earlier picture)
-        // are not needed, only its layout is made what the compute shader writes through.
-        const VkImageMemoryBarrier to_general{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = ALL_ACCESS,
-            .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = *extra->image,
-            .subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-        };
-        Cmd().PipelineBarrier(ALL_STAGES, ALL_STAGES, 0, to_general);
-        impl.present_frame_gen->GenerateInto(impl.device, *extra, generation);
+        // The made frame is copied in (every texel; the frame's earlier picture is not needed).
+        impl.present_frame_gen->GenerateInto(Cmd(), *extra, generation);
     }
 }
 
@@ -6993,6 +6975,7 @@ void Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
     impl.pass_depth_of_color.clear();
     impl.last_depth_by_extent.clear();
     impl.depth_write_draws.clear();
+    impl.temporal_mask_passes.clear();
     impl.upscaled_into_twin = false;
     // For the status bar: the stage that actually wrote the frame and its real input/output sizes.
     const Rescale::Factor setting = impl.RescaleFactor();
@@ -7284,12 +7267,12 @@ void Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
         }
     }
 
-    // Frame generation. The frame holds the final picture here (blit or passes, DLAA, neural
-    // rendering and final FSR are recorded), and the caller hands it to the PresentManager only
-    // after this command buffer is submitted, so the optical flow recorded now is on the queue
-    // before the Streamline-hooked present that generates the extra frames reads it. FSR3 and
-    // Lossless Scaling record their chain here and write the generated frames, which the caller
-    // presents before this one.
+    // Frame generation (AMD FSR 3.1, PresentFrameGen): the frame holds the final picture here
+    // (blit or passes, final FSR are recorded) and not yet the overlay below, so the generator
+    // interpolates the game's picture only. `picture_rect` is where it lies in the frame (the
+    // letterbox is copied, not interpolated). impl.presents_recorded is still the value the
+    // upscaler's Prepare of this present's scene got (it is counted further down).
+    size_t generated_count = 0;
     if (impl.present_frame_gen) {
         PresentRecording recording{
             .cmdbuf = Cmd(),
@@ -7300,11 +7283,43 @@ void Recorder::RecordPresent(Texture& texture, Frame& frame, std::vector<Frame*>
                 },
             .keepalive = &flight.keepalive,
         };
-        const size_t generated_count = impl.present_frame_gen->Process(
-            impl.device, frame, static_cast<VkFormat>(impl.present_target->SwapchainImageFormat()),
-            VkExtent2D{guest.extent.width, guest.extent.height},
-            impl.present_target->UsesPresentThread(), recording,
-            impl.present_target->MaxExtraFrames());
+        const std::shared_ptr<SinkFsr3Fi> generator = impl.FrameGenFsr3();
+        // The game's HUD layer, when a blended draw went into it in this present (the rule and
+        // the recording: DrawContext::TemporalBeforeDraw): made readable here as the window
+        // filter's source is (GENERAL, after its writers, the game's texture left as it is).
+        PresentFrameGen::HudLayer hud{};
+        if (generator && impl.fg_hud_layer_present == impl.presents_recorded &&
+            impl.draw_resources && FrameGenHudMaskEnabled()) {
+            const std::shared_ptr<Texture> layer = impl.fg_hud_layer.lock();
+            if (layer && layer->storage && layer->storage->image &&
+                layer->storage->samples == VK_SAMPLE_COUNT_1_BIT) {
+                const VkImageView view = impl.draw_resources->GetView(
+                    *layer, {
+                                .format = layer->host.format,
+                                .type = VK_IMAGE_VIEW_TYPE_2D,
+                                .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                                .levels = 1,
+                                .layers = 1,
+                            });
+                if (view != VK_NULL_HANDLE) {
+                    const bool saved = track_writes;
+                    track_writes = false;
+                    PrepareImages({{layer->storage.get(), VK_IMAGE_LAYOUT_GENERAL}});
+                    track_writes = saved;
+                    NoteTouched(layer->storage);
+                    flight.keepalive.push_back(layer);
+                    hud.view = view;
+                    hud.flip_rows =
+                        PresentFlipsRows(impl.device_window_origin.load(std::memory_order_relaxed));
+                }
+            }
+        }
+        generated_count = impl.present_frame_gen->Process(
+            generator, impl.device, *impl.allocator, frame, picture_rect, hud,
+            impl.presents_recorded, recording, impl.present_target->MaxExtraFrames());
+    }
+
+    if (generated_count != 0) {
         GenerateFrames(generated_count, frame, generated);
     }
 
@@ -8276,7 +8291,19 @@ void Context::Impl::ExecutePresent(const VC::PresentRequest& request, InFlight& 
             SCOPE_EXIT {
                 Common::TlRing::Note(Common::TlRing::RHandE, request.seq);
             };
-            // The generated frames lie between the previous picture and this one: they come first.
+            // The generated frames lie between the previous picture and this one: they come first,
+            // at once; the real frame half a game frame later (PresentFrameGen::PlanHandOver, all
+            // defaults while frame generation is off).
+            if (present_frame_gen) {
+                const PresentFrameGen::HandOver plan =
+                    present_frame_gen->PlanHandOver(generated.size());
+                for (Frame* extra : generated) {
+                    extra->via_present_thread = plan.present_thread;
+                }
+                frame->via_present_thread = plan.present_thread;
+                frame->not_before = plan.real_not_before;
+                frame->discard = plan.discard_real;
+            }
             for (Frame* extra : generated) {
                 present_target->PresentFrame(extra);
             }

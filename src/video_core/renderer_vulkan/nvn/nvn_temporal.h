@@ -85,7 +85,31 @@ public:
                      VkExtent2D target, u32 depth_mode, f32 depth_min, f32 depth_max, bool mesh,
                      u64 binding_address);
 
+    /// Object masks (a camera layout's `object_masks`): 0 none, 1 mask A only, 2 masks A and B.
+    /// EDEN_NVN_TEMPORAL_OBJECT_MASK=0|1|2 (unset: 2 while frame generation is on, else 0), and 0
+    /// unless the camera block accepted last has a layout with object masks (Kirby Air Riders'
+    /// layout, by its own checks).
+    [[nodiscard]] u32 ObjectMaskMode();
+
+    /// The camera block accepted last has a layout whose game draws its HUD into a layer of its
+    /// own (`ui_layer`: Kirby Air Riders' layout, by its own checks): frame generation's HUD-less
+    /// picture (PresentFrameGen) may look for it.
+    [[nodiscard]] bool UiLayer();
+
     // ---- the replaced network's DLSS evaluation ----
+
+    /// One object mask the game drew this frame (a full-screen pass into an RG16F / RGBA16F
+    /// target of the render size, with the scene depth attached): where its R is >= 0.5 the
+    /// motion pass writes zero motion. Mask A: the camera-followed character (RG16F); mask B: all
+    /// characters (RGBA16F). GENERAL layout, ordered after its writers; invalid: none.
+    struct ObjectMask {
+        SinkDlss::Image image;
+        u64 serial{}; ///< its guest texture (logged)
+    };
+    struct ObjectMasks {
+        ObjectMask a;
+        ObjectMask b;
+    };
 
     /// What the evaluation of present `present` gets.
     struct Frame {
@@ -95,6 +119,17 @@ public:
         bool reset{}; ///< a new history (no valid camera pair)
         bool depth_inverted_known{};
         bool depth_inverted{};
+        /// Frame generation's camera (SinkFsr3Fi::SceneInputs), from the projection of the camera
+        /// block accepted in this scene frame (the game's own matrix: the jitter is a viewport
+        /// offset at replay, so it is unjittered). The stored depth of a surface at view distance
+        /// v > 0 is depth_a + depth_b / v; tan_half_fov_x / _y are 1 / |P[0][0]| and
+        /// 1 / |P[1][1]|. camera_valid is false when no block was accepted in this scene frame
+        /// (a held camera does not count) or the matrix gives no finite values.
+        f32 depth_a{};
+        f32 depth_b{};
+        f32 tan_half_fov_x{};
+        f32 tan_half_fov_y{};
+        bool camera_valid{};
     };
 
     /// Before SinkDlss::Evaluate: the jitter the scene draws of this present used, and (motion
@@ -105,13 +140,15 @@ public:
     /// `owner` (the evaluating DrawContext) has its own motion image: two queues' flights may
     /// run at the same time. The camera pair itself is shared by the context: one replaced
     /// network per frame is expected (two queues evaluating would alternate the pair, giving
-    /// wrong motion, not a crash). Outside a render pass; binds a compute pipeline.
+    /// wrong motion, not a crash). Outside a render pass; binds a compute pipeline. `masks`:
+    /// this frame's object masks (ObjectMaskMode), read at the depth's texel coordinates.
     [[nodiscard]] Frame BeginEvaluation(const Device& device, MemoryAllocator& allocator,
                                         vk::CommandBuffer cmd, u64 present,
                                         const SinkDlss::Image& depth, VkExtent2D render,
                                         VkExtent2D output, VkExtent2D color_image,
                                         const void* owner,
-                                        std::vector<std::shared_ptr<void>>& keepalive);
+                                        std::vector<std::shared_ptr<void>>& keepalive,
+                                        const ObjectMasks& masks);
 
     /// After it, and for a replaced network DLSS did not evaluate (`evaluated` false: no jitter
     /// and no camera pair until it evaluates again): `depth_serial` becomes the scene depth the
@@ -177,6 +214,12 @@ private:
     u64 camera_address{};  ///< the accepted block's binding address
     bool depth_inverted{}; ///< from the last accepted camera
     bool depth_inverted_known{};
+    bool object_masks{}; ///< the last accepted camera's layout has object masks
+    bool ui_layer{};     ///< ... and a HUD layer
+    bool mask_a_logged{};
+    bool mask_b_logged{};
+    u64 window_mask_a{}; ///< evaluations of the stats window given mask A / mask B
+    u64 window_mask_b{};
     // The motion pass.
     std::shared_ptr<MotionPass> motion; ///< also held by every flight that used it
     bool motion_failed{};

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <boost/container/deque.hpp>
@@ -14,6 +15,7 @@
 #include "common/common_types.h"
 #include "common/hdr.h"
 #include "common/polyfill_thread.h"
+#include "common/thread.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -47,6 +49,19 @@ struct Frame {
     /// Rendered through the renderer's Scheduler (Present) rather than submitted by another queue
     /// user (PresentSubmitted, nvn-hle): only those frames are paced by the scheduler's ticks.
     bool renderer_paced{true};
+    // Set by nvn-hle's frame generation before PresentSubmitted; GetRenderFrame clears them.
+    /// The swapchain copy of this frame starts no earlier than this (the real frame half a game
+    /// frame after the generated one). The default: at once.
+    std::chrono::steady_clock::time_point not_before{};
+    /// PresentSubmitted consumes the frame without showing it (its render_ready is waited on, it
+    /// goes back to the free queue): EDEN_NVN_FG_SHOW.
+    bool discard{};
+    /// PresentSubmitted hands this and every later frame to the "VulkanPresent" thread, started on
+    /// first use when asynchronous presentation is off, so not_before does not stall the caller.
+    bool via_present_thread{};
+    /// A made frame (not a game frame): nvn-hle does not count it as a displayed frame
+    /// (EmuWindow::OnFrameDisplayed advances TAS input once per game frame).
+    bool generated{};
 };
 
 class PresentManager {
@@ -94,9 +109,10 @@ public:
     /// How many additional frames can be queued without stalling the render thread
     [[nodiscard]] size_t MaxExtraFrames() const;
 
-    /// True when frames are presented by the "VulkanPresent" thread instead of the render thread.
+    /// True when frames are presented by the "VulkanPresent" thread instead of the render thread
+    /// (asynchronous presentation, or a frame asked for it: Frame::via_present_thread).
     [[nodiscard]] bool UsesPresentThread() const noexcept {
-        return use_present_thread;
+        return use_present_thread || submitted_thread.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] std::size_t SwapchainImageCount() const { return swapchain_image_count; }
@@ -114,6 +130,12 @@ private:
     void RecreateSwapchain(Frame* frame);
 
     void DiscardFrame(Frame* frame);
+
+    /// Waits until frame->not_before (sleeps to about 1 ms before it, then a precise wait).
+    void WaitNotBefore(const Frame* frame);
+
+    /// The swapchain copy and present of a frame PresentSubmitted got, or its discard.
+    void ShowSubmitted(Frame* frame);
 
     void SetImageCount();
 
@@ -134,10 +156,17 @@ private:
     std::mutex swapchain_mutex;
     std::mutex queue_mutex;
     std::mutex free_mutex;
+    /// Never set: its WaitFor is the precise wait of WaitNotBefore (a high resolution OS timer to
+    /// shortly before the deadline on Windows, then a CPU wait). Declared before present_thread,
+    /// which may wait on it until it is joined.
+    Common::Event pacing_event;
     std::jthread present_thread;
     bool blit_supported;
     bool storage_supported;
     bool use_present_thread;
+    /// The present thread was started for PresentSubmitted frames (Frame::via_present_thread)
+    /// although use_present_thread is off; from then on every PresentSubmitted frame goes to it.
+    std::atomic<bool> submitted_thread{};
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};
     std::atomic<VkFormat> swapchain_image_format{};

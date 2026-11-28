@@ -35,6 +35,7 @@
 #include "video_core/renderer_base.h"
 #include "video_core/upscaler.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
+#include "video_core/renderer_vulkan/nvn/nvn_fsr3_fi.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/fsr3.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
@@ -145,8 +146,12 @@ public:
     }
 
     void PresentFrame(Frame* frame) override {
+        const bool generated = frame->generated; // (the present thread may reuse it after this)
         present_manager.PresentSubmitted(frame);
-        window.OnFrameDisplayed();
+        if (!generated) {
+            // Once per game frame: a frame generation's made frame is not counted.
+            window.OnFrameDisplayed();
+        }
     }
 
 private:
@@ -599,6 +604,30 @@ AliasTransferGpu* Context::Impl::AliasGpu() {
     return alias_gpu.get();
 }
 
+std::shared_ptr<SinkFsr3Fi> Context::Impl::FrameGenFsr3() {
+    if (!SinkFsr3Fi::Enabled()) {
+        return nullptr;
+    }
+    const std::scoped_lock lock{frame_gen_fsr3_mutex};
+    if (frame_gen_fsr3_refused) {
+        return nullptr;
+    }
+    if (!frame_gen_fsr3) {
+        // The same instance the present and every queue's upscaler see (one per allocator).
+        frame_gen_fsr3 = SinkFsr3Fi::Create(device, *allocator);
+        if (!frame_gen_fsr3) {
+            frame_gen_fsr3_refused = true; // Create said why, once
+            return nullptr;
+        }
+    }
+    if (frame_gen_fsr3->Failed()) {
+        // It said why, once. Kept (not reset): flights recorded with it may still run.
+        frame_gen_fsr3_refused = true;
+        return nullptr;
+    }
+    return frame_gen_fsr3;
+}
+
 Context::Impl::~Impl() {
     {
         std::scoped_lock lock{state_mutex};
@@ -720,8 +749,9 @@ Context::Impl::~Impl() {
     ra.prologue_timeline = {};
     ra.inject_scratch = {};
     importer.reset();
-    // The frame generation chains record through the presentation passes' recorder.
     present_frame_gen.reset();
+    // The frame generator's images come from `allocator` (the flights holding it are gone).
+    frame_gen_fsr3.reset();
     present_scratch = {};
     window_filter.reset();
     window_fsr.reset();

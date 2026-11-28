@@ -2652,10 +2652,76 @@ void DrawContext::TemporalBeforeDraw(bool mesh) {
         temporal_pass_present = present;
         temporal_scene_pass = depth_target.texture != nullptr &&
                               temporal->IsScenePass(depth_target.texture->serial, present);
+        // An object mask candidate (a camera layout with object masks only): colour 0 RG16F or
+        // RGBA16F with a depth attachment of its size. Whether it is one draw with depth test and
+        // write off, and whose depth it has, is decided at the evaluation (nvn_upscale.cpp).
+        temporal_mask_entry = ~size_t{0};
+        const Texture* const colour = color_targets[0].texture.get();
+        const Texture* const depth = depth_target.texture.get();
+        if (colour != nullptr && depth != nullptr &&
+            (colour->host.format == VK_FORMAT_R16G16_SFLOAT ||
+             colour->host.format == VK_FORMAT_R16G16B16A16_SFLOAT) &&
+            colour->desc.width == depth->desc.width &&
+            colour->desc.height == depth->desc.height && temporal->ObjectMaskMode() != 0) {
+            temporal_mask_entry = impl.temporal_mask_passes.size();
+            impl.temporal_mask_passes.push_back({
+                .colour_serial = colour->serial,
+                .depth_serial = depth->serial,
+                .format = colour->host.format,
+                .width = colour->desc.width,
+                .height = colour->desc.height,
+            });
+        }
+        // Frame generation's HUD layer candidate (FrameGenHudMaskEnabled, a camera layout with
+        // `ui_layer` only): colour 0 an 8-bit RGBA format, the render rectangle's aspect ratio
+        // (within a pixel), at least 1280 wide, neither the render size nor the size of the
+        // image the network reads. Its blended draws below make it the HUD layer.
+        temporal_hud_candidate = false;
+        const VkExtent2D render = impl.temporal_render_extent;
+        const VkExtent2D network = impl.temporal_network_extent;
+        if (colour != nullptr && render.width != 0 && render.height != 0) {
+            const VkFormat format = colour->host.format;
+            const bool rgba8 = format == VK_FORMAT_R8G8B8A8_UNORM ||
+                               format == VK_FORMAT_R8G8B8A8_SRGB ||
+                               format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
+                               format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+            const u32 width = colour->desc.width;
+            const u32 height = colour->desc.height;
+            // |width * render.height / render.width - height| <= 1
+            const s64 aspect_error = static_cast<s64>(width) * render.height -
+                                     static_cast<s64>(height) * render.width;
+            temporal_hud_candidate =
+                rgba8 && width >= 1280 && (aspect_error < 0 ? -aspect_error : aspect_error) <=
+                                              static_cast<s64>(render.width) &&
+                !(width == render.width && height == render.height) &&
+                !(width == network.width && height == network.height) &&
+                FrameGenHudMaskEnabled() && temporal->UiLayer();
+        }
     }
     bool jitter = false;
     std::array<f32, 2> offset{};
     const bool depth_test = VC::DepthStencilState::DepthTestEnable(fixed.depth_stencil) != 0;
+    if (temporal_mask_entry < impl.temporal_mask_passes.size()) [[unlikely]] {
+        Context::Impl::TemporalMaskPass& entry = impl.temporal_mask_passes[temporal_mask_entry];
+        ++entry.draws;
+        entry.depth_off = entry.depth_off && !depth_test &&
+                          VC::DepthStencilState::DepthWriteEnable(fixed.depth_stencil) == 0;
+    }
+    if (temporal_hud_candidate && VC::ColorState::BlendEnabled(fixed.color, 0)) [[unlikely]] {
+        // A blended draw into the HUD layer: it holds this present's HUD.
+        impl.fg_hud_layer = color_targets[0].texture;
+        impl.fg_hud_layer_present = present;
+        if (!impl.fg_hud_layer_logged) {
+            impl.fg_hud_layer_logged = true;
+            const Texture& layer = *color_targets[0].texture;
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] fg: HUD layer found: texture {:#x}, format {}, {}x{} (blended draws, "
+                     "render {}x{}); the made frames keep the HUD of the real frame",
+                     layer.serial, static_cast<u32>(layer.host.format), layer.desc.width,
+                     layer.desc.height, impl.temporal_render_extent.width,
+                     impl.temporal_render_extent.height);
+        }
+    }
     if (depth_test && depth_target.texture != nullptr &&
         VC::DepthStencilState::DepthWriteEnable(fixed.depth_stencil) != 0) {
         ++impl.depth_write_draws[depth_target.texture->serial];

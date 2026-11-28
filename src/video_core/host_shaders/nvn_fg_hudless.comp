@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright 2026 n2den contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// NVN HLE frame generation (Vulkan::Nvn::PresentFrameGen, nvn_frame_gen.cpp): a HUD-less picture
+// for AMD FSR 3.1 frame interpolation, made from the presented frame and the game's HUD layer
+// (Kirby Air Riders draws its HUD into a layer of its own whose alpha is the scene's
+// transmittance: 1 = no HUD). The generator interpolates the HUD-less pictures and then takes the
+// presented frame's pixel wherever the HUD-less and the presented pixel differ by about 10% or
+// more in a channel. So where the layer shows HUD the output is the frame's colour changed just
+// enough for that test (c >= 0.15 ? c * 0.8 : c + 0.12 per channel, on the stored display-encoded
+// values); everywhere else, and outside the picture rectangle, it is the frame's colour unchanged.
+// The HUD coverage is the minimum alpha of five taps (the centre and +-1.5 frame pixels in x and
+// y), so the HUD's soft edges are inside the mask. Written for n2den.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D frame_colour; // the presented frame (texelFetch)
+layout(binding = 1) uniform sampler2D hud_layer;    // the HUD layer (linear); unused without one
+layout(binding = 2, rgba16f) uniform writeonly image2D hudless;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 frame_size;
+    ivec2 rect_origin; // the picture rectangle in the frame: uv 0..1 over it is the whole layer
+    ivec2 rect_size;
+    uint flags;        // bit 0: a HUD layer is bound; bit 1: its rows are flipped against the
+                       // frame's; bit 2: debug, masked pixels tinted red
+    float threshold;   // alpha below this is HUD
+} pc;
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, pc.frame_size))) {
+        return;
+    }
+    vec4 colour = texelFetch(frame_colour, pixel, 0);
+    if ((pc.flags & 1u) != 0u && all(greaterThanEqual(pixel, pc.rect_origin)) &&
+        all(lessThan(pixel, pc.rect_origin + pc.rect_size))) {
+        vec2 uv = (vec2(pixel - pc.rect_origin) + 0.5) / vec2(pc.rect_size);
+        if ((pc.flags & 2u) != 0u) {
+            uv.y = 1.0 - uv.y;
+        }
+        const vec2 offset = vec2(1.5) / vec2(pc.rect_size);
+        float alpha = textureLod(hud_layer, uv, 0.0).a;
+        alpha = min(alpha, textureLod(hud_layer, uv + vec2(offset.x, 0.0), 0.0).a);
+        alpha = min(alpha, textureLod(hud_layer, uv - vec2(offset.x, 0.0), 0.0).a);
+        alpha = min(alpha, textureLod(hud_layer, uv + vec2(0.0, offset.y), 0.0).a);
+        alpha = min(alpha, textureLod(hud_layer, uv - vec2(0.0, offset.y), 0.0).a);
+        if (alpha < pc.threshold) {
+            vec3 rgb = mix(colour.rgb + 0.12, colour.rgb * 0.8, step(vec3(0.15), colour.rgb));
+            if ((pc.flags & 4u) != 0u) {
+                rgb = mix(rgb, vec3(1.0, 0.0, 0.0), 0.6);
+            }
+            colour.rgb = rgb;
+        }
+    }
+    imageStore(hudless, pixel, colour);
+}

@@ -19,11 +19,19 @@
 // static surface at its depth. The scene viewport is assumed to cover exactly the render
 // rectangle DLSS reads (NDC -1..1 maps to its pixels); a scene drawn into a sub-viewport of it
 // would get wrong motion.
+//
+// Object masks (flag bits 2 and 3; a camera layout with masks, SinkTemporal::ObjectMaskMode):
+// images the game drew at the scene depth's size, read at the depth's texel. Where a present
+// mask's R is >= 0.5 the result is zero motion: the pixel is taken to stay where it is on screen
+// (Kirby Air Riders: mask A is the rider the camera follows, mask B every rider). An absent mask
+// is bound to the scene depth and never read.
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D scene_depth;
 layout(binding = 1, rg16f) uniform writeonly image2D motion;
+layout(binding = 2) uniform sampler2D object_mask_a;
+layout(binding = 3) uniform sampler2D object_mask_b;
 
 layout(push_constant) uniform PushConstants {
     mat4 reproject;    // this frame's unjittered clip space -> the previous frame's
@@ -32,7 +40,8 @@ layout(push_constant) uniform PushConstants {
     ivec2 origin;      // the rectangle's origin in the depth image
     float depth_min;   // the viewport's depth range: stored = min + (max - min) * t
     float depth_scale; // 1 / (max - min)
-    uint flags;        // bit 0: OpenGL clip depth (z = 2t - 1), else z = t; bit 1: the debug view
+    uint flags;        // bit 0: OpenGL clip depth (z = 2t - 1), else z = t; bit 1: the debug view;
+                       // bit 2: object mask A present; bit 3: object mask B present
 } pc;
 
 void main() {
@@ -62,6 +71,12 @@ void main() {
                 result = delta;
             }
         }
+    }
+    if ((pc.flags & 4u) != 0u && texelFetch(object_mask_a, pixel + pc.origin, 0).r >= 0.5) {
+        result = vec2(0.0);
+    }
+    if ((pc.flags & 8u) != 0u && texelFetch(object_mask_b, pixel + pc.origin, 0).r >= 0.5) {
+        result = vec2(0.0);
     }
     if ((pc.flags & 2u) != 0u) {
         // EDEN_NVN_DLSS_DEBUG=motion: the motion as a colour, 0.5 + motion / 32 per axis (x red,

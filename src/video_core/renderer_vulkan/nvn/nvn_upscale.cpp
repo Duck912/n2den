@@ -32,6 +32,7 @@
 #include "video_core/nvn/upscaler_status.h"
 #include "video_core/renderer_vulkan/nvn/nvn_dlss.h"
 #include "video_core/renderer_vulkan/nvn/nvn_fsr3.h"
+#include "video_core/renderer_vulkan/nvn/nvn_fsr3_fi.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_temporal.h"
@@ -363,8 +364,51 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
                                     : sink_dlss->NetworkViewport();
     in.present = impl.presents_recorded;
 
-    // The inputs as DLSS reads them, ordered after their writers by the sink's tracking.
-    std::array<std::pair<Storage*, VkImageLayout>, 3> reads;
+    // Object masks for the camera motion (SinkTemporal::ObjectMask; only for a camera layout with
+    // them, ObjectMaskMode): of this present's candidate passes (DrawContext::TemporalBeforeDraw),
+    // those with exactly one draw, depth test and write off, the scene depth attached and the
+    // render rectangle's size. The first RG16F one is mask A, the first RGBA16F one mask B.
+    SinkTemporal::ObjectMasks masks;
+    std::array<Texture*, 2> mask_textures{};
+    const u32 mask_mode = temporal_job && in.depth.Valid() && job.scene_depth_serial != 0
+                              ? temporal->ObjectMaskMode()
+                              : 0;
+    if (mask_mode != 0) {
+        std::array<bool, 2> decided{false, mask_mode < 2};
+        for (const Context::Impl::TemporalMaskPass& pass : impl.temporal_mask_passes) {
+            if (pass.draws != 1 || !pass.depth_off || pass.depth_serial != job.scene_depth_serial ||
+                pass.width != in.color.width || pass.height != in.color.height) {
+                continue;
+            }
+            const size_t slot = pass.format == VK_FORMAT_R16G16_SFLOAT ? 0 : 1;
+            if (decided[slot]) {
+                continue;
+            }
+            decided[slot] = true;
+            const auto it = impl.textures.find(pass.colour_serial);
+            if (it == impl.textures.end()) {
+                continue;
+            }
+            const UpscaleImage mask_image{.texture = it->second.get()};
+            if (!sampled(mask_image)) {
+                continue;
+            }
+            SinkDlss::Image image =
+                image_of(mask_image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, pass.width, pass.height);
+            if (!image.Valid()) {
+                continue;
+            }
+            mask_textures[slot] = mask_image.texture;
+            (slot == 0 ? masks.a : masks.b) = SinkTemporal::ObjectMask{
+                .image = image,
+                .serial = pass.colour_serial,
+            };
+        }
+    }
+
+    // The inputs as DLSS reads them, ordered after their writers by the sink's tracking (the
+    // object masks too: the motion pass samples them).
+    std::array<std::pair<Storage*, VkImageLayout>, 5> reads;
     size_t read_count = 0;
     reads[read_count++] = {job.input.texture->storage.get(), VK_IMAGE_LAYOUT_GENERAL};
     if (in.depth.Valid()) {
@@ -374,6 +418,11 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
         reads[read_count++] = {job.motion_vectors.texture->storage.get(),
                                VK_IMAGE_LAYOUT_GENERAL};
     }
+    for (Texture* const mask : mask_textures) {
+        if (mask != nullptr) {
+            reads[read_count++] = {mask->storage.get(), VK_IMAGE_LAYOUT_GENERAL};
+        }
+    }
     host->HostTransitionMany(std::span<const std::pair<Storage*, VkImageLayout>>{reads.data(),
                                                                                  read_count});
     host->HostFlushBarrier();
@@ -381,7 +430,11 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     // camera motion (a compute pass from the depth DLSS reads); a new history whenever no valid
     // camera pair exists. Its pass binds a compute pipeline: the dirty marking below covers it.
     SinkDlss::Image motion_view; // EDEN_NVN_DLSS_DEBUG=motion: shown in place of the output
+    SinkTemporal::Frame camera_frame; // its camera for frame generation (none without it)
     if (temporal_job) {
+        // The sizes frame generation's HUD layer rule compares passes with (nvn_draw.cpp).
+        impl.temporal_render_extent = {in.color.width, in.color.height};
+        impl.temporal_network_extent = in.color.size;
         // The size the scene draws' jitter is scaled to: the image DLSS reads (a twin of another
         // size than the drawn images), or just its rectangle when that is a corner of a larger
         // image the scene was not drawn into (Kirby Air Riders: 2560x1440 in 3072x1728).
@@ -393,7 +446,8 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
         const SinkTemporal::Frame frame =
             temporal->BeginEvaluation(impl.device, *impl.allocator, host->HostCmd(), in.present,
                                       in.depth, {in.color.width, in.color.height}, in.output,
-                                      colour_basis, this, host->HostFlight().keepalive);
+                                      colour_basis, this, host->HostFlight().keepalive, masks);
+        camera_frame = frame;
         in.jitter = frame.jitter;
         if (frame.motion.Valid() && SinkTemporal::DebugMotionView()) {
             motion_view = frame.motion;
@@ -411,6 +465,35 @@ bool DrawContext::EvaluateDlss(const UpscaleJob& job, bool dlaa,
     const bool evaluated =
         use_fsr3 ? sink_fsr3->Evaluate(host->HostCmd(), in, host->HostFlight().keepalive)
                  : sink_dlss->Evaluate(host->HostCmd(), in, host->HostFlight().keepalive);
+    // AMD FSR 3.1 frame generation (nvn_fsr3_fi.h): the scene's depth and motion are valid only
+    // here, so its scene passes are recorded now, with the inputs exactly as the upscaler got
+    // them; also when the upscaler failed (the caller's fallback stage still writes the picture).
+    // The frame is made at the present that shows this scene: RecordPresent calls Generate before
+    // it counts that present, so both see the same impl.presents_recorded (in.present).
+    if (in.depth.Valid()) {
+        if (const std::shared_ptr<SinkFsr3Fi> generator = impl.FrameGenFsr3()) {
+            // (motion_vectors_jittered is not passed on: SceneInputs takes motion without the
+            // jitter, which a replaced network's camera motion is; a game's own jittered vectors
+            // are given as they are)
+            const SinkFsr3Fi::SceneInputs scene{
+                .depth = in.depth,
+                .motion = in.motion_vectors,
+                .motion_scale = in.motion_scale,
+                .jitter = in.jitter,
+                .depth_inverted = in.depth_inverted,
+                .depth_a = camera_frame.depth_a,
+                .depth_b = camera_frame.depth_b,
+                .tan_half_fov_x = camera_frame.tan_half_fov_x,
+                .tan_half_fov_y = camera_frame.tan_half_fov_y,
+                .camera_valid = camera_frame.camera_valid,
+                .reset = in.reset,
+                .present = in.present,
+            };
+            static_cast<void>(
+                generator->Prepare(host->HostCmd(), scene, host->HostFlight().keepalive));
+            host->HostFlight().keepalive.push_back(generator);
+        }
+    }
     if (temporal_job) {
         temporal->EndEvaluation(in.present, evaluated, job.scene_depth_serial, in.reset);
     }

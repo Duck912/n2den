@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <thread>
+
+#include "common/logging.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/frontend/emu_window.h"
@@ -183,6 +186,12 @@ Frame* PresentManager::GetRenderFrame() {
     frame->present_done.Wait();
     frame->present_done.Reset();
 
+    // The presentation requests of the frame's previous use do not carry over.
+    frame->not_before = {};
+    frame->discard = false;
+    frame->via_present_thread = false;
+    frame->generated = false;
+
     return frame;
 }
 
@@ -203,15 +212,67 @@ void PresentManager::Present(Frame* frame) {
 
 void PresentManager::PresentSubmitted(Frame* frame) {
     frame->renderer_paced = false;
-    if (use_present_thread) {
+    if (frame->via_present_thread && !use_present_thread &&
+        !submitted_thread.load(std::memory_order_relaxed) &&
+        swapchain.PresentTimeline() != VK_NULL_HANDLE) {
+        // nvn-hle's frame generation: the real frame waits for its time on the present thread,
+        // not on the caller's (the replay's). Started once and kept, so the frames stay in the
+        // order they were handed over. Only with the present timeline: then the swapchain's
+        // acquire does not wait for a renderer tick from that thread (AcquireNextImage).
+        // Before the thread exists only this caller presents (inline), so nothing races here.
+        submitted_thread.store(true, std::memory_order_release);
+        present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
+        LOG_INFO(Render_Vulkan, "[nvn] frame generation presents on the VulkanPresent thread "
+                                "(asynchronous presentation is off)");
+    }
+    if (use_present_thread || submitted_thread.load(std::memory_order_relaxed)) {
         std::unique_lock lock{queue_mutex};
         present_queue.push_back(frame);
         frame_cv.notify_one();
     } else {
-        CopyToSwapchain(frame);
+        ShowSubmitted(frame);
         std::scoped_lock lock{free_mutex};
         free_queue.push_back(frame);
         free_cv.notify_one();
+    }
+}
+
+void PresentManager::ShowSubmitted(Frame* frame) {
+    if (frame->discard) {
+        // Its render_ready semaphore must still be waited on before the frame is used again.
+        DiscardFrame(frame);
+        return;
+    }
+    WaitNotBefore(frame);
+    CopyToSwapchain(frame);
+}
+
+void PresentManager::WaitNotBefore(const Frame* frame) {
+    using Clock = std::chrono::steady_clock;
+    if (frame->not_before == Clock::time_point{}) {
+        return;
+    }
+    // At most a little over half a game frame (the caller clamps it); a deadline far away (a
+    // clock fault) is not waited for.
+    constexpr auto max_wait = std::chrono::milliseconds{100};
+    const auto start = Clock::now();
+    if (frame->not_before <= start || frame->not_before - start > max_wait) {
+        return;
+    }
+    // Event::WaitFor sleeps on a high resolution timer to about 1 ms before the deadline
+    // (Windows), then waits on the CPU; the loop covers an early return.
+    while (true) {
+        const auto now = Clock::now();
+        if (now >= frame->not_before) {
+            break;
+        }
+        const auto remaining = frame->not_before - now;
+        if (remaining > std::chrono::microseconds{200}) {
+            void(pacing_event.WaitFor(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(remaining)));
+        } else {
+            std::this_thread::yield();
+        }
     }
 }
 
@@ -357,7 +418,7 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height,
 }
 
 void PresentManager::WaitPresent() {
-    if (!use_present_thread) {
+    if (!UsesPresentThread()) {
         return;
     }
 
@@ -391,7 +452,8 @@ void PresentManager::PresentThread(std::stop_token token) {
             // before the queue lock goes out of scope. This way the swapchain
             // lock in WaitPresent is guaranteed to occur after here.
             void(std::exchange(lock, std::unique_lock{swapchain_mutex}));
-            CopyToSwapchain(frame);
+            // (a frame's not_before is waited for here, holding only the swapchain lock)
+            ShowSubmitted(frame);
 
             // Free the frame for reuse
             std::scoped_lock fl{free_mutex};

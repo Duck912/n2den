@@ -174,6 +174,24 @@ constexpr f32 CAMERA_FOV = 60.0f * std::numbers::pi_v<f32> / 180.0f;
     return value;
 }
 
+/// EDEN_NVN_FSR3_PUSH_SAMPLERS=1: the two samplers are ordinary sampler bindings pushed with every
+/// dispatch instead of immutable samplers of the push descriptor set layout. In the frame
+/// interpolation passes (nvn_fsr3_fi.cpp) an immutable sampler that was never written read as 0 on
+/// one NVIDIA driver (2026-11-28); this switch is for comparing the upscaler's picture both ways.
+/// Read once; unset or anything else: immutable samplers, as before.
+[[nodiscard]] bool PushSamplers() {
+    static const bool push = [] {
+        const char* const text = std::getenv("EDEN_NVN_FSR3_PUSH_SAMPLERS");
+        const bool on = text != nullptr && text[0] == '1' && text[1] == '\0';
+        if (on) {
+            LOG_INFO(Render_Vulkan, "[nvn] fsr3: samplers are pushed with each dispatch "
+                                    "(EDEN_NVN_FSR3_PUSH_SAMPLERS=1)");
+        }
+        return on;
+    }();
+    return push;
+}
+
 void LogOnce(std::string line) {
     static std::mutex mutex;
     static std::set<std::string> logged;
@@ -370,7 +388,7 @@ bool SinkFsr3::EnsurePasses(bool depth_inverted) {
                     .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
                     .descriptorCount = 1,
                     .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-                    .pImmutableSamplers = &samplers[index],
+                    .pImmutableSamplers = PushSamplers() ? nullptr : &samplers[index],
                 });
             }
             pass.set_layout = logical.CreateDescriptorSetLayout({
@@ -597,10 +615,10 @@ void SinkFsr3::RetireIdleContexts(u64 present, u32 keep) {
 
 void SinkFsr3::Dispatch(vk::CommandBuffer cmd, const Pass& pass, VkBuffer uniforms,
                         std::span<const Bound> bound, u32 groups_x, u32 groups_y) const {
-    std::array<VkDescriptorImageInfo, 16> images;
-    std::array<VkDescriptorBufferInfo, 16> buffers;
-    std::array<VkWriteDescriptorSet, 16> writes;
-    const u32 count = static_cast<u32>((std::min)(bound.size(), pass.kinds.size()));
+    std::array<VkDescriptorImageInfo, 18> images;
+    std::array<VkDescriptorBufferInfo, 18> buffers;
+    std::array<VkWriteDescriptorSet, 18> writes;
+    u32 count = static_cast<u32>((std::min)(bound.size(), pass.kinds.size()));
     for (u32 binding = 0; binding < count; ++binding) {
         const Kind kind = pass.kinds[binding];
         VkWriteDescriptorSet& write = writes[binding];
@@ -633,6 +651,30 @@ void SinkFsr3::Dispatch(vk::CommandBuffer cmd, const Pass& pass, VkBuffer unifor
             write.descriptorType = kind == Kind::Image ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                                        : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             write.pImageInfo = &images[binding];
+        }
+    }
+    if (PushSamplers()) {
+        // s_PointClamp (1000) and s_LinearClamp (1001), pushed with the rest.
+        const std::array<VkSampler, 2> samplers{*point_sampler, *linear_sampler};
+        for (u32 index = 0; index < samplers.size(); ++index) {
+            images[count] = VkDescriptorImageInfo{
+                .sampler = samplers[index],
+                .imageView = VK_NULL_HANDLE,
+                .imageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+            writes[count] = VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .pNext = nullptr,
+                .dstSet = VK_NULL_HANDLE,
+                .dstBinding = 1000 + index,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                .pImageInfo = &images[count],
+                .pBufferInfo = nullptr,
+                .pTexelBufferView = nullptr,
+            };
+            ++count;
         }
     }
     cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pass.pipeline);

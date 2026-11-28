@@ -91,6 +91,7 @@ struct DrawResources;
 struct StorageViewCache;
 class DrawContext;
 class PresentChain;
+class SinkFsr3Fi;
 
 namespace VC = VideoCommon::Nvn;
 
@@ -922,9 +923,17 @@ struct Context::Impl {
     std::unique_ptr<MemoryAllocator> allocator;
     std::shared_ptr<::Vulkan::FSR> upscaler_fsr;
     std::unique_ptr<::Vulkan::FSR> final_fsr;
-    /// DLSS frame generation of the presented frames; null without a renderer (headless
-    /// contexts). Replay thread only; released before `allocator` (it owns images from it).
+    /// Frame generation of the presented frames (AMD FSR 3.1, Settings::NvnFrameGenFsr3); null
+    /// without a renderer (headless contexts). Replay thread only.
     std::unique_ptr<PresentFrameGen> present_frame_gen;
+    /// The context's FSR 3.1 frame generator (SinkFsr3Fi::Create with `allocator`): Prepare where
+    /// a temporal upscaler evaluates (nvn_upscale.cpp), Generate in RecordPresent. Made on first
+    /// use by FrameGenFsr3(); released before `allocator` (it owns images from it).
+    std::mutex frame_gen_fsr3_mutex;
+    std::shared_ptr<SinkFsr3Fi> frame_gen_fsr3;
+    bool frame_gen_fsr3_refused{}; ///< Create returned null or the generator failed: not again
+    /// The generator while Settings::NvnFrameGenFsr3() holds and it can run; null otherwise.
+    [[nodiscard]] std::shared_ptr<SinkFsr3Fi> FrameGenFsr3();
     std::optional<VkExtent2D> upscaler_fsr_extent;
     std::optional<VkExtent2D> final_fsr_extent;
     std::optional<HostImporter> importer;
@@ -965,6 +974,37 @@ struct Context::Impl {
     /// target serial. The scene depth of a network that reads a corner rectangle is the depth of
     /// the rectangle's size with the most of them. Cleared with pass_depth_of_color.
     std::unordered_map<u64, u32> depth_write_draws;
+    /// The temporal inputs on and the accepted camera layout has object masks
+    /// (SinkTemporal::ObjectMaskMode): this present's passes that can be an object mask, in the
+    /// order recorded. A candidate pass has colour 0 RG16F or RGBA16F and a depth attachment of the
+    /// colour's size; `draws` counts all its draws, `depth_off` holds while each of them had depth
+    /// test and depth write off. DrawContext::TemporalBeforeDraw adds and updates them; the
+    /// network replacement's evaluation picks the masks (nvn_upscale.cpp). Cleared with
+    /// pass_depth_of_color.
+    struct TemporalMaskPass {
+        u64 colour_serial{};
+        u64 depth_serial{};
+        VkFormat format{VK_FORMAT_UNDEFINED};
+        u32 width{};
+        u32 height{};
+        u32 draws{};
+        bool depth_off{true};
+    };
+    std::vector<TemporalMaskPass> temporal_mask_passes;
+    /// The render rectangle and the size of the image it lies in of the last temporal evaluation
+    /// of a replaced network (nvn_upscale.cpp; zero before the first): the HUD layer rule below
+    /// compares pass sizes with them.
+    VkExtent2D temporal_render_extent{};
+    VkExtent2D temporal_network_extent{};
+    /// Frame generation's HUD layer (FrameGenHudMaskEnabled, a camera layout with `ui_layer`): the
+    /// texture bound as colour 0 (the twin when the pass drew at the Resolution setting's size) of
+    /// the last blended draw into a pass that matches the rule in DrawContext::TemporalBeforeDraw,
+    /// and impl.presents_recorded at that draw. RecordPresent uses it only when that is the
+    /// present being recorded. Kept across presents (the layer keeps its contents); weak, so it
+    /// never outlives the texture cache or the allocator.
+    std::weak_ptr<Texture> fg_hud_layer;
+    u64 fg_hud_layer_present{~u64{0}};
+    bool fg_hud_layer_logged{};
     /// EDEN_NX2_RESCALE_AFTER_UPSCALE: the upscale wrote its output's twin in this frame; passes after it
     /// (HUD, composite) are drawn at the scaled size, everything before it at the guest size. Cleared at present.
     bool upscaled_into_twin{};

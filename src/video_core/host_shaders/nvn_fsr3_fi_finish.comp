@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: Copyright 2026 n2den contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+
+// NVN HLE (Vulkan::Nvn::SinkFsr3Fi): the made frame's alpha set to 1. AMD's interpolation pass
+// leaves its inpainting weight in the alpha (0 for almost every pixel) and the inpainting pass
+// writes 1 only where it changed a pixel: harmless on AMD's opaque swapchain, but a frame the
+// present path treats like the game's (overlay blending, window captures) must be opaque.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform image2D picture;
+
+layout(push_constant) uniform PushConstants {
+    uvec2 size;
+} pc;
+
+void main() {
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.size))) {
+        return;
+    }
+    const vec4 value = imageLoad(picture, ivec2(pixel));
+    imageStore(picture, ivec2(pixel), vec4(value.rgb, 1.0));
+}

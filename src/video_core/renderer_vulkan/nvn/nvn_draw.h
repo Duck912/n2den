@@ -754,6 +754,12 @@ private:
     bool temporal_scene_pass{false};
     bool temporal_jitter_applied{false};
     u64 temporal_pass_present{~u64{0}};
+    /// The bound pass's entry in impl.temporal_mask_passes (an object mask candidate, decided with
+    /// temporal_scene_pass), or ~0: none.
+    size_t temporal_mask_entry{~size_t{0}};
+    /// The bound pass can be frame generation's HUD layer (impl.fg_hud_layer), decided with
+    /// temporal_scene_pass.
+    bool temporal_hud_candidate{false};
     std::array<f32, 2> temporal_offset{};
     /// Before a draw's dynamic state: the scene-pass test, the jitter and the camera capture.
     void TemporalBeforeDraw(bool mesh);
