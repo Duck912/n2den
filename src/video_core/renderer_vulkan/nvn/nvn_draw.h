@@ -52,6 +52,10 @@ struct DumpTicket;
 
 namespace Vulkan::Nvn {
 
+/// EDEN_NX2_RESCALE_AFTER_UPSCALE=1 (nvn_draw.cpp): the Resolution setting scales only what comes after an upscale
+/// that wrote a scaled output (the scene stays at the game's own size).
+[[nodiscard]] bool RescaleAfterUpscale();
+
 class SinkDlss;
 class SinkTemporal;
 

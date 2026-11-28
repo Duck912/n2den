@@ -852,6 +852,14 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
     temporal_targets_dirty = true;
 }
 
+bool RescaleAfterUpscale() {
+    static const bool on = [] {
+        const char* v = std::getenv("EDEN_NX2_RESCALE_AFTER_UPSCALE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 void DrawContext::DecideTargetScale() {
     targets_scaled = false;
     const Rescale::Factor factor = impl.RescaleFactor();
@@ -883,6 +891,12 @@ void DrawContext::DecideTargetScale() {
         depth = impl.RescaleShapeOf(*depth_target.texture->storage, depth_target.alias);
     }
     if (color_count == 0 && !has_depth) {
+        return;
+    }
+    // EDEN_NX2_RESCALE_AFTER_UPSCALE=1: the scene stays at the game's own size (no twin round trips for a
+    // compute-heavy frame); only the passes after the upscale that wrote a scaled output are scaled.
+    if (RescaleAfterUpscale() && !impl.upscaled_into_twin) {
+        ++impl.stats.rescale_native_passes;
         return;
     }
     if (!Rescale::PassScaled(factor, std::span<const Rescale::Shape>{colors.data(), color_count},

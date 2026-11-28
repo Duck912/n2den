@@ -107,12 +107,32 @@ void Context::Impl::RecordScaleBlit(vk::CommandBuffer cmd, Storage& native, bool
     // may only be blitted nearest.
     // Diagnostics: EDEN_NX2_RESCALE_BLIT_NEAREST=1 blits every format nearest (packed normals, ids and
     // histories survive a twin <-> guest round trip unblended).
-    static const bool force_nearest = [] {
+    // =2: only floating-point colour (HDR scene colour, lighting) is filtered; normalized and integer formats
+    // (packed normals, ids, histories) are nearest. At fractional factors a nearest upscale repeats rows and
+    // columns unevenly (1, 2, 1, 2 at 1.5X), a grid over everything a dispatch wrote at the guest size.
+    static const int nearest_mode = [] {
         const char* v = std::getenv("EDEN_NX2_RESCALE_BLIT_NEAREST");
-        return v != nullptr && v[0] == '1';
+        return v != nullptr ? std::atoi(v) : 0;
     }();
-    const bool filtered = !force_nearest && native.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
-                          !VideoCore::Surface::IsPixelFormatInteger(native.host.pixel_format);
+    const auto is_float = [](VkFormat f) {
+        switch (f) {
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const bool colour_filterable = native.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                                   !VideoCore::Surface::IsPixelFormatInteger(native.host.pixel_format);
+    const bool filtered = colour_filterable &&
+                          (nearest_mode == 0 || (nearest_mode == 2 && is_float(native.host.format)));
     const VkImageSubresourceLayers layers{
         .aspectMask = native.aspect,
         .mipLevel = 0,

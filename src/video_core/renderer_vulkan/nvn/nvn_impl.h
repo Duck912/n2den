@@ -961,6 +961,9 @@ struct Context::Impl {
     /// (width << 32 | height): the scene depth for a network whose colour a depth-less pass made
     /// (Kirby Air Riders' NDSR input is a full-screen pass). Cleared with pass_depth_of_color.
     std::unordered_map<u64, u64> last_depth_by_extent;
+    /// EDEN_NX2_RESCALE_AFTER_UPSCALE: the upscale wrote its output's twin in this frame; passes after it
+    /// (HUD, composite) are drawn at the scaled size, everything before it at the guest size. Cleared at present.
+    bool upscaled_into_twin{};
     std::unordered_map<u64, bool> program_tensor_math;
     vk::Queue queue;
     vk::CommandPool command_pool;

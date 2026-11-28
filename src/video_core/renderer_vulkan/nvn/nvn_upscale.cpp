@@ -867,19 +867,48 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
     // 2562x1440 for a 2560x1440 output), is evaluated as it is.
     const Rescale::Factor factor = impl.RescaleFactor();
     std::array<std::shared_ptr<Texture>, 2> twins;
+    std::shared_ptr<Texture> held_output_twin; ///< keeps the output's twin alive while the job uses it
     std::string basis = "native"; // 1X: nothing else to say
     if (factor.Active()) {
         const Rescale::Rect scaled = Rescale::ScaleRect(
             factor, {static_cast<s32>(input_rect.x), static_cast<s32>(input_rect.y),
                      input_rect.width, input_rect.height});
         const char* twin_refusal = nullptr;
-        if (scaled.width == 0 || scaled.height == 0) {
+        // The output's twin (as the game's own EvaluateDlss, EvaluateDlssOp): the network's output is
+        // the final 3D picture of a DLSS-output game (Kirby Air Riders), so the scaled scene goes to
+        // a scaled output instead of being cut back to the guest size first (the "does not fit"
+        // fallback, which also dropped rows once twin blits were nearest).
+        const Rescale::Rect scaled_output = Rescale::ScaleRect(
+            factor, {static_cast<s32>(output_rect.x), static_cast<s32>(output_rect.y),
+                     output_rect.width, output_rect.height});
+        std::shared_ptr<Texture> output_twin;
+        if (Rescale::Classify(factor, impl.RescaleShapeOf(*output->storage, false)) ==
+            Rescale::Reason::Eligible) {
+            output_twin = impl.ScaledTextureOf(*output);
+            if (output_twin != nullptr &&
+                (!impl.EnsureImage(*output_twin->storage) || scaled_output.width == 0 ||
+                 scaled_output.height == 0 ||
+                 static_cast<u32>(scaled_output.x) + scaled_output.width > output_twin->desc.width ||
+                 static_cast<u32>(scaled_output.y) + scaled_output.height > output_twin->desc.height)) {
+                output_twin = nullptr;
+            }
+        }
+        const u32 limit_w = output_twin ? scaled_output.width : output_rect.width;
+        const u32 limit_h = output_twin ? scaled_output.height : output_rect.height;
+        if (RescaleAfterUpscale() && output_twin) {
+            // The scene is guest-sized in this mode: DLSS reads it as it is and writes the scaled output.
+            held_output_twin = output_twin;
+            job.output.texture = output_twin.get();
+            job.output_rect = {static_cast<u32>(scaled_output.x), static_cast<u32>(scaled_output.y),
+                               scaled_output.width, scaled_output.height};
+            impl.upscaled_into_twin = true;
+            basis = "native scene into the output's twin";
+        } else if (scaled.width == 0 || scaled.height == 0) {
             basis = "native: empty scaled input rectangle";
-        } else if (!VideoCore::Upscaler::UpscaleInputFitsOutput(
-                       scaled.width, scaled.height, output_rect.width, output_rect.height)) {
+        } else if (!VideoCore::Upscaler::UpscaleInputFitsOutput(scaled.width, scaled.height, limit_w,
+                                                               limit_h)) {
             basis = fmt::format("native: the scaled input {}x{} does not fit the {}x{} output",
-                                scaled.width, scaled.height, output_rect.width,
-                                output_rect.height);
+                                scaled.width, scaled.height, limit_w, limit_h);
         } else if (!UpscaleTwinOf(*colour, 0, twins[0], &twin_refusal) || twins[0] == nullptr) {
             basis = fmt::format("native: no usable colour twin ({})",
                                 twin_refusal != nullptr ? twin_refusal : "none");
@@ -887,6 +916,12 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
             job.input.texture = twins[0].get();
             job.input_rect = {static_cast<u32>(scaled.x), static_cast<u32>(scaled.y), scaled.width,
                               scaled.height};
+            if (output_twin) {
+                held_output_twin = output_twin;
+                job.output.texture = output_twin.get();
+                job.output_rect = {static_cast<u32>(scaled_output.x), static_cast<u32>(scaled_output.y),
+                                   scaled_output.width, scaled_output.height};
+            }
             // Depth must match the colour's size: its twin, or none (the far plane).
             const char* depth_refusal = nullptr;
             if (depth && UpscaleTwinOf(*depth, 0, twins[1], &depth_refusal) && twins[1] != nullptr) {
@@ -897,6 +932,10 @@ bool DrawContext::UpscaleNetwork(const VideoCore::Upscaler::Rect& input_rect,
                 basis = fmt::format("twin, far-plane depth ({})",
                                     depth ? (depth_refusal != nullptr ? depth_refusal : "none")
                                           : "no scene depth found");
+            }
+            if (output_twin) {
+                basis += ", into the output's twin";
+                impl.upscaled_into_twin = true;
             }
         }
     }
