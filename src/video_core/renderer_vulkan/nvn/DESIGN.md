@@ -886,6 +886,16 @@ factor is a constant of the run; at 1X nothing below exists (no twin, the push c
   rectangle, DLSS (or the FSR1 / bilinear stand-in) is evaluated on the twins: rectangles, jitter and motion
   vector scale in scaled pixels, the output stays the guest-sized texture. Otherwise every image is read
   guest-sized (`EnsureContents` downscales). The status bar's `Render:` size is the size actually evaluated.
+- **Round trips.** A compute-heavy frame moves images between twin and guest size many times per frame
+  (compute writes stay guest-sized; the next scaled pass upscales them, the next dispatch downscales the
+  twin again): Kirby Air Riders at 2X made ~80 downscale and ~40 upscale blits a frame (`[nvn] rescale:`
+  log line). A linear filter on every trip blended packed G-buffer data (normals, ids) and temporal
+  histories into colour noise, grids and stripes; `EDEN_NX2_RESCALE_BLIT_NEAREST=1` blits every format
+  nearest and Kirby renders clean at 2X. Fractional factors (1.5X) keep a separate fault: compute
+  `texelFetch` / `imageLoad` coordinates are scaled as `(c * 3) >> 1` (`rescaling_pass.cpp` `Scale`),
+  an uneven lattice that repeats every two guest texels.
+- **Replaced networks' depth.** A network whose colour a depth-less pass made (Kirby's full-screen resolve)
+  takes the frame's last depth target of the colour's size (`last_depth_by_extent`) instead of the far plane.
 - **Failure modes.** A twin image that cannot be created makes the pass guest-sized (`RevertTargetScale`,
   logged); a failed downscale logs once and the reader sees the stale guest-sized image. Counters in the
   `rescale_*` TSV rows: scaled passes, guest-sized passes of an active setting, downscale / upscale blits,
