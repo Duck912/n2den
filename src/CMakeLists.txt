@@ -287,6 +287,10 @@ add_subdirectory(input_common)
 add_subdirectory(frontend_common)
 add_subdirectory(shader_recompiler)
 
+# Offline NVN shader translation tool; built explicitly, not part of emulator packages.
+add_executable(nvn_offline EXCLUDE_FROM_ALL ../tools/n2den/nvn_offline.cpp)
+target_link_libraries(nvn_offline PRIVATE video_core shader_recompiler ${PLATFORM_LIBRARIES})
+
 if (YUZU_TESTS)
     add_subdirectory(tests)
 endif()
