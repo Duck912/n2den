@@ -564,7 +564,13 @@ struct PipelineCache::Impl {
     /// One idle runner: takes idle jobs at low thread priority until the queue is empty or an
     /// asynchronous compile is waiting.
     void RunIdle();
+    /// One idle job on a fairness credit (KickIdle), then gives the credit slot back.
+    void RunIdleCredit();
+    /// A creation-time compute job the build queue refused: its count and claim go back.
+    void CreationComputeRejected(IdleCompute& job);
     void RunIdleCompute(IdleCompute& job);
+    /// Count a creation-time compute job until it completes or is rejected.
+    void CreationComputeQueued();
     static constexpr u32 MAX_IDLE_RUNNERS = 2;
 
     // --- compile paths ------------------------------------------------------------------------
@@ -724,6 +730,14 @@ struct PipelineCache::Impl {
     mutable std::atomic<u64> logged_compiled{~u64{0}};
     std::atomic<u64> stat_compiled{};
     std::atomic<u64> stat_failures{};
+    /// Waits on another thread's compile that passed 10 s (WaitPending): a build that does not finish.
+    std::atomic<u64> stat_stalled_waits{};
+    /// Idle compute jobs run on a fairness credit while asynchronous builds waited (KickIdle).
+    std::atomic<u64> stat_idle_credit_jobs{};
+    /// The shader store was empty when the session started (a first start: nothing to precompile). Idle
+    /// creation-time compute compiles then run eagerly (PrepareCompute): on a 4-thread CPU the idle queue left
+    /// ~3,400 of Kirby's compiles to the replay thread (22 s of stalls in 95 s against 11.6 s eager, same memory).
+    std::atomic<bool> first_start{false};
     std::atomic<u64> stat_rejected_shaders{};
     std::atomic<u64> stat_disk_written{};
     std::atomic<u64> stat_disk_rejected{};
@@ -752,6 +766,14 @@ struct PipelineCache::Impl {
     std::mutex idle_mutex;
     std::deque<IdleCompute> idle_queue;
     u32 idle_runners{};
+    /// Fairness credits (under idle_mutex): one per IDLE_CREDIT_EVERY finished asynchronous builds
+    /// while idle work is queued; a credit runs one idle job on the preload pool even while
+    /// asynchronous builds wait. At most one credit job at a time.
+    u32 idle_credits{};
+    bool idle_credit_running{};
+    u32 async_done_since_credit{}; // under idle_mutex
+    static constexpr u32 IDLE_CREDIT_EVERY = 8;
+    static constexpr u32 MAX_IDLE_CREDITS = 4;
     /// Asynchronous compiles queued and not yet started by a worker.
     std::atomic<u64> async_waiting{};
     /// Creation-time compute pipelines not dispatched yet: their disk records are posted at the
@@ -778,7 +800,7 @@ struct PipelineCache::Impl {
         ListGraphics = 2,
         CreationCompute = 3,
     };
-    void QueueBuild(BuildPriority priority, std::function<void()> job);
+    bool QueueBuild(BuildPriority priority, std::function<void()> job);
     void RunNextBuild();
     std::mutex build_mutex;
     std::array<std::deque<std::function<void()>>, 4> build_queues;
@@ -1045,6 +1067,14 @@ struct PipelineCache::Impl {
     std::unique_ptr<Common::ThreadWorker> optimize_workers;
     /// Lowering of the programs the game creates (background priority).
     std::unique_ptr<Common::ThreadWorker> prepare_workers;
+    /// First start only (first_start): creation-time compute compiles get the precompile's throughput, every
+    /// hardware thread but two at normal priority. A 4-thread PC otherwise has one background preload worker for
+    /// ~5,500 of Kirby's compute shaders at ~1-2 s each on a cold driver cache, and the replay thread ends up
+    /// compiling them one by one at its dispatches (0 fps). Created on first use.
+    std::unique_ptr<Common::ThreadWorker> first_start_workers;
+    size_t preload_worker_count{};
+    std::once_flag first_start_workers_once;
+    Common::ThreadWorker* FirstStartPool();
 
     std::jthread loader;
 };

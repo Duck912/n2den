@@ -32,6 +32,7 @@
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "core/debugger/nx2_debug_tools.h"
+#include "video_core/pipeline_readiness.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
@@ -618,7 +619,13 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
     } else {
         if (options.preload) {
             const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
-            const size_t threads = static_cast<size_t>(std::max<s64>(1, hw / 2 - 1));
+            size_t threads = static_cast<size_t>(std::max<s64>(1, hw / 2 - 1));
+            // EDEN_NX2_NVN_PRELOAD_WORKERS: worker-count experiments (a 4-thread PC gets 1)
+            if (const char* v = std::getenv("EDEN_NX2_NVN_PRELOAD_WORKERS"); v != nullptr && std::atoi(v) > 0) {
+                threads = static_cast<size_t>(std::atoi(v));
+            }
+            LOG_INFO(Render_Vulkan, "[nvn] pipeline preload workers: {} (hardware threads {})", threads, hw);
+            preload_worker_count = threads;
             workers.reset(new Common::ThreadWorker(threads, "NvnPipelineLoader", {},
                                                    Common::ThreadPlacement::Background));
         }
@@ -668,6 +675,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
 
 PipelineCache::Impl::~Impl() {
     stopping = true;
+    VideoCore::PipelineReadiness::first_start = false;
     if (loader.joinable()) {
         loader.request_stop();
         loader.join();
@@ -677,6 +685,7 @@ PipelineCache::Impl::~Impl() {
     }
     workers.reset();
     async_workers.reset();
+    first_start_workers.reset();
     // Optimize jobs hold pipelines and shader sets of the maps: joined before those go.
     part_workers.reset();
     optimize_workers.reset();
@@ -1327,9 +1336,48 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
 // lookups and compilation
 // ================================================================================================
 
+namespace {
+/// Runs `f` when it goes out of scope unless `on` was cleared: a pending claim is released on every
+/// way out of a compile, including an exception (a skipped release left the key pending, and every
+/// later lookup of it waited forever).
+template <typename F>
+struct ScopeExit {
+    F f;
+    bool on = true;
+    ~ScopeExit() {
+        if (on) {
+            f();
+        }
+    }
+};
+template <typename F>
+ScopeExit(F) -> ScopeExit<F>;
+} // namespace
+
 void PipelineCache::Impl::WaitPending(const std::shared_ptr<PendingKey>& pending) {
+    // A compile another thread owns. It normally finishes in milliseconds; one that does not (a worker
+    // stuck in the driver, or a claim some path failed to release) must not hold this thread (the
+    // replay thread, for a draw or a dispatch) forever: that froze first starts at 0 fps until a
+    // restart (players' reports, 2026-11-28). Every 10 s the wait is logged; after 30 s the caller
+    // stops waiting and compiles its own copy (a duplicate compile is harmless, a frozen game is not).
+    constexpr auto kReport = std::chrono::seconds{10};
+    constexpr int kGiveUpAfter = 3; // reports, i.e. 30 s
+    const VideoCore::PipelineReadiness::Stall stall;
     std::unique_lock lock{pending->mutex};
-    pending->cv.wait(lock, [&] { return pending->outstanding.load() == 0; });
+    const auto ready = [&] { return pending->outstanding.load() == 0; };
+    for (int waited = 1; !pending->cv.wait_for(lock, kReport, ready); ++waited) {
+        ++stat_stalled_waits;
+        LOG_WARNING(Render_Vulkan,
+                    "[nvn] a pipeline compile owned by another thread has kept this thread waiting "
+                    "{} s (outstanding {}, creation-time {}, taken {}, list build {}){}",
+                    waited * 10, pending->outstanding.load(), pending->at_creation,
+                    pending->taken.load(), pending->list_build,
+                    waited >= kGiveUpAfter ? ": not waiting longer, compiling here" : "");
+        if (waited >= kGiveUpAfter) {
+            NoteRow("pipeline: gave up waiting 30 s for another thread's compile; compiled here");
+            return;
+        }
+    }
 }
 
 bool PipelineCache::Impl::WaitLoaderQueued() {
@@ -1340,6 +1388,7 @@ bool PipelineCache::Impl::WaitLoaderQueued() {
     if (loader_queued) {
         return false;
     }
+    const VideoCore::PipelineReadiness::Stall stall;
     loader_cv.wait(lock, [this] { return loader_queued || stopping.load(); });
     return true;
 }
@@ -1418,6 +1467,20 @@ void PipelineCache::Impl::AsyncQueued() {
 }
 
 void PipelineCache::Impl::AsyncDone() {
+    bool kick = false;
+    {
+        std::scoped_lock lock{idle_mutex}; // the count and the credits together: no lost or doubled credit
+        if (!idle_queue.empty() && ++async_done_since_credit >= IDLE_CREDIT_EVERY) {
+            async_done_since_credit = 0;
+            if (idle_credits < MAX_IDLE_CREDITS) {
+                ++idle_credits;
+                kick = true;
+            }
+        }
+    }
+    if (kick) {
+        KickIdle();
+    }
     if (options.shader_notify != nullptr) {
         options.shader_notify->MarkShaderComplete();
     }
@@ -1574,10 +1637,13 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         std::unique_ptr<TextureOracle> frozen = oracle.Freeze(stage_mask);
         if (!frozen) {
             // An oracle that cannot be copied cannot be used by a worker: compile here.
-            auto result = CompileGraphics(request, key, had_variants, false, &source.state);
-            ReleasePending(pending_graphics, key, claim);
-            return result;
+            const ScopeExit release{[&] { ReleasePending(pending_graphics, key, claim); }};
+            const VideoCore::PipelineReadiness::Stall stall;
+            return CompileGraphics(request, key, had_variants, false, &source.state);
         }
+        // Until the job is queued this thread holds the claim: anything that throws before then
+        // must not leave the key pending.
+        ScopeExit release{[&] { ReleasePending(pending_graphics, key, claim); }};
         auto job = std::make_shared<AsyncGraphicsJob>();
         job->request.state = request.state;
         job->draw_state = source.state;
@@ -1602,10 +1668,19 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         job->request.oracle = job->oracle.get();
         job->key = key;
         job->had_variants = had_variants;
-        job->pending = std::move(claim);
+        job->pending = claim;
         AsyncQueued();
+        try {
+            async_workers->QueueWork([this, job] { RunAsyncGraphics(*job); });
+        } catch (...) {
+            AsyncDone();
+            if (--async_waiting == 0) {
+                KickIdle(); // the job never starts, so its start does not give the gate back
+            }
+            throw;
+        }
+        release.on = false; // the job releases it
         ++stat_async_queued;
-        async_workers->QueueWork([this, job] { RunAsyncGraphics(*job); });
         *not_ready = true;
         NoteNotReady("draw", key.hashes);
         return nullptr;
@@ -1630,7 +1705,11 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         NoteRow("pipeline: draw skipped, the pipeline was rejected earlier");
         return nullptr;
     }
-    auto result = CompileGraphics(request, key, had_variants, false, &source.state);
+    std::shared_ptr<GraphicsPipeline> result;
+    {
+        const VideoCore::PipelineReadiness::Stall stall;
+        result = CompileGraphics(request, key, had_variants, false, &source.state);
+    }
     if (!result && gpl) {
         // Not built again for every later draw of the key (the asynchronous path does the same).
         std::scoped_lock lock{pipeline_mutex};
@@ -1959,10 +2038,11 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
         }
         std::unique_ptr<TextureOracle> frozen = oracle.Freeze(1u << STAGE_COMPUTE);
         if (!frozen) {
-            auto result = CompileCompute(request, key, had_variants);
-            ReleasePending(pending_compute, key, claim);
-            return result;
+            const ScopeExit release{[&] { ReleasePending(pending_compute, key, claim); }};
+            const VideoCore::PipelineReadiness::Stall stall;
+            return CompileCompute(request, key, had_variants);
         }
+        ScopeExit release{[&] { ReleasePending(pending_compute, key, claim); }};
         auto job = std::make_shared<AsyncComputeJob>();
         job->request.program.hash = request.program.hash;
         if (request.program.control != nullptr && request.program.code != nullptr) {
@@ -1977,10 +2057,19 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
         job->request.oracle = job->oracle.get();
         job->key = key;
         job->had_variants = had_variants;
-        job->pending = std::move(claim);
+        job->pending = claim;
         AsyncQueued();
+        try {
+            async_workers->QueueWork([this, job] { RunAsyncCompute(*job); });
+        } catch (...) {
+            AsyncDone();
+            if (--async_waiting == 0) {
+                KickIdle(); // the job never starts, so its start does not give the gate back
+            }
+            throw;
+        }
+        release.on = false; // the job releases it
         ++stat_async_queued;
-        async_workers->QueueWork([this, job] { RunAsyncCompute(*job); });
         *not_ready = true;
         NoteNotReady("dispatch", hashes);
         return nullptr;
@@ -2004,9 +2093,9 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
                          "compile started; compiled by the dispatch (#{})",
                          key.hash, taken);
             }
-            auto result = CompileCompute(request, key, had_variants);
-            ReleasePending(pending_compute, key, pending);
-            return result;
+            const ScopeExit release{[&] { ReleasePending(pending_compute, key, pending); }};
+            const VideoCore::PipelineReadiness::Stall stall;
+            return CompileCompute(request, key, had_variants);
         }
         const auto wait_start = std::chrono::steady_clock::now();
         WaitPending(pending);
@@ -2016,6 +2105,7 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
             return hit;
         }
     }
+    const VideoCore::PipelineReadiness::Stall stall;
     return CompileCompute(request, key, had_variants);
 }
 
@@ -2027,6 +2117,9 @@ void PipelineCache::Impl::PrepareCompute(const StageProgram& program,
         return;
     }
     created_compute.try_emplace(program.hash, std::chrono::steady_clock::now());
+    if (idle && first_start.load(std::memory_order_relaxed)) {
+        idle = false; // first start: on the preload workers now, not only while no asynchronous build waits
+    }
     if (!workers && !async_workers) {
         return;
     }
@@ -2104,12 +2197,16 @@ void PipelineCache::Impl::PrepareCompute(const StageProgram& program,
     // Network programs always take the idle queue: a title creates them in a burst (OoT: 51 at
     // the first frame, ~21 worker-s, one of them dispatched ~30 s later), which on the preload
     // workers occupied all of them for ~3 s right at the first frame.
+    // This thread holds the new claim until a job owns it: a failure to queue releases it.
+    ScopeExit release{[&, held = claim] { ReleasePending(pending_compute, key, held); }};
     if (idle || network) {
         // EDEN_NX2_NVN_COMPUTE_AT_CREATE=idle: low thread priority, and only while no
         // asynchronous compile waits for a worker (less pop-in, more waiting at first dispatch).
         {
             std::scoped_lock lock{idle_mutex};
             idle_queue.push_back(IdleCompute{key, program, std::move(owner), std::move(claim)});
+            release.on = false;
+            CreationComputeQueued();
         }
         KickIdle();
         return;
@@ -2118,7 +2215,41 @@ void PipelineCache::Impl::PrepareCompute(const StageProgram& program,
     // at first dispatch, which is what the frame needs.
     auto job = std::make_shared<IdleCompute>(
         IdleCompute{key, program, std::move(owner), std::move(claim)});
-    QueueBuild(BuildPriority::CreationCompute, [this, job] { RunIdleCompute(*job); });
+    CreationComputeQueued();
+    release.on = false; // QueueBuild publishes the job before anything in it can throw: the job owns the claim
+    if (Common::ThreadWorker* const pool = FirstStartPool()) {
+        pool->QueueWork([this, job] { RunIdleCompute(*job); });
+        return;
+    }
+    if (!QueueBuild(BuildPriority::CreationCompute, [this, job] { RunIdleCompute(*job); })) {
+        CreationComputeRejected(*job);
+    }
+}
+
+Common::ThreadWorker* PipelineCache::Impl::FirstStartPool() {
+    if (!first_start.load(std::memory_order_relaxed) || stopping.load()) {
+        return nullptr;
+    }
+    std::call_once(first_start_workers_once, [this] {
+        const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
+        // What the preload and compile workers leave, minus one hardware thread that is always left free: never the
+        // whole CPU (the user's rule, 2026-11-29). 8 threads: 2; 16 threads: 4; a 4-thread PC: none (the preload
+        // worker keeps the compiles). EDEN_NX2_NVN_FIRST_START_WORKERS: experiments.
+        size_t threads = static_cast<size_t>((std::max<s64>)(
+            0, hw - 1 - static_cast<s64>(preload_worker_count) - static_cast<s64>(async_worker_count)));
+        if (const char* v = std::getenv("EDEN_NX2_NVN_FIRST_START_WORKERS"); v != nullptr && std::atoi(v) > 0) {
+            threads = static_cast<size_t>(std::atoi(v));
+        }
+        if (threads == 0) {
+            LOG_INFO(Render_Vulkan, "[nvn] first start: no thread to spare beside the pipeline workers (hardware threads "
+                     "{}): creation-time compute compiles stay on the preload worker", hw);
+            return;
+        }
+        first_start_workers.reset(new Common::ThreadWorker(threads, "NvnFirstStart"));
+        LOG_INFO(Render_Vulkan, "[nvn] first start: creation-time compute compiles on {} threads (hardware threads {})",
+                 threads, hw);
+    });
+    return first_start_workers.get();
 }
 
 bool PipelineCache::Impl::PrefetchCompute(const StageProgram& program,
@@ -2133,6 +2264,7 @@ bool PipelineCache::Impl::PrefetchCompute(const StageProgram& program,
     key.try_switch_hash = TrySwitchesHash();
     key.hash = program.hash;
     std::shared_ptr<PendingKey> claim;
+    bool created = false;
     {
         std::scoped_lock lock{pipeline_mutex};
         if (compute.contains(key)) {
@@ -2151,8 +2283,11 @@ bool PipelineCache::Impl::PrefetchCompute(const StageProgram& program,
             claim->outstanding = 1;
             claim->at_creation = true;
             pending_compute.emplace(key, claim);
+            created = true;
         }
     }
+    ScopeExit release{[&, held = claim] { ReleasePending(pending_compute, key, held); }};
+    release.on = created;
     const u64 queued = ++prefetched_compute;
     if (queued <= 16 || queued % 256 == 0) {
         LOG_INFO(Render_Vulkan, "[nvn] compute program {:016x}: compile queued ahead of its dispatch (#{})",
@@ -2160,7 +2295,12 @@ bool PipelineCache::Impl::PrefetchCompute(const StageProgram& program,
     }
     auto job = std::make_shared<IdleCompute>(
         IdleCompute{key, program, std::move(owner), std::move(claim)});
-    QueueBuild(BuildPriority::Lookahead, [this, job] { RunIdleCompute(*job); });
+    CreationComputeQueued();
+    release.on = false; // as in PrepareCompute: the published job owns the claim
+    if (!QueueBuild(BuildPriority::Lookahead, [this, job] { RunIdleCompute(*job); })) {
+        CreationComputeRejected(*job);
+        return false;
+    }
     return true;
 }
 
@@ -2177,9 +2317,46 @@ void PipelineCache::Impl::KickIdle() {
     }
     while (idle_runners < MAX_IDLE_RUNNERS &&
            idle_runners < idle_queue.size() && async_waiting.load() == 0) {
-        ++idle_runners;
         pool->QueueWork([this] { RunIdle(); });
+        ++idle_runners; // counted once queued (a failed QueueWork leaves the count right)
     }
+    // Bounded fairness (first starts): while asynchronous builds keep waiting, the idle queue would
+    // never run and every creation-time compute compile would end up on the replay thread at its
+    // first dispatch. Every IDLE_CREDIT_EVERY finished asynchronous builds earn one credit; a credit
+    // runs one idle job on the preload pool (never the shared asynchronous pool), one at a time.
+    if (workers && async_waiting.load() != 0 && idle_credits > 0 && !idle_credit_running &&
+        !idle_queue.empty()) {
+        workers->QueueWork([this] { RunIdleCredit(); });
+        --idle_credits;
+        idle_credit_running = true;
+    }
+}
+
+void PipelineCache::Impl::RunIdleCredit() {
+    IdleCompute job;
+    bool have = false;
+    {
+        std::scoped_lock lock{idle_mutex};
+        if (!stopping.load() && !idle_queue.empty()) {
+            job = std::move(idle_queue.front());
+            idle_queue.pop_front();
+            have = true;
+        }
+    }
+    if (have) {
+        ++stat_idle_credit_jobs;
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+        RunIdleCompute(job);
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Normal);
+    }
+    {
+        std::scoped_lock lock{idle_mutex};
+        idle_credit_running = false;
+        if (!have && idle_credits < MAX_IDLE_CREDITS) {
+            ++idle_credits; // nothing was left to run: refunded
+        }
+    }
+    KickIdle();
 }
 
 void PipelineCache::Impl::RunIdle() {
@@ -2200,7 +2377,34 @@ void PipelineCache::Impl::RunIdle() {
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Normal);
 }
 
+void PipelineCache::Impl::CreationComputeRejected(IdleCompute& job) {
+    // The build queue refused the job (no pool, or stopping): the count it added and its claim go back, or a
+    // first-start hold would wait for a build that never runs. A claim another job shares is released by that job.
+    if (options.shader_notify != nullptr) {
+        options.shader_notify->MarkShaderComplete();
+    }
+    if (job.claim && !job.claim->taken.exchange(true)) {
+        ReleasePending(pending_compute, job.key, job.claim);
+    }
+}
+
+void PipelineCache::Impl::CreationComputeQueued() {
+    // Counted with the asynchronous builds (the embedder's first-start splash and the status bar read
+    // ShaderNotify): a creation-time compute job is queued here and done when RunIdleCompute returns.
+    if (options.shader_notify != nullptr) {
+        options.shader_notify->MarkShaderBuilding();
+    }
+}
+
 void PipelineCache::Impl::RunIdleCompute(IdleCompute& job) {
+    struct Done {
+        VideoCore::ShaderNotify* notify;
+        ~Done() {
+            if (notify != nullptr) {
+                notify->MarkShaderComplete();
+            }
+        }
+    } const done{options.shader_notify};
     if (job.claim->taken.exchange(true)) {
         return; // a dispatch took it over and releases the claim
     }

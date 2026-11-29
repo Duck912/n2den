@@ -14,6 +14,7 @@
 
 #include "common/frame_stats.h"
 #include "common/logging.h"
+#include "video_core/pipeline_readiness.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "video_core/load_progress.h"
 #include "video_core/nvn/sink.h"
@@ -576,10 +577,10 @@ void PipelineCache::Impl::RunLoader(std::stop_token stop) {
 // portable state list, local shader store, never-dispatched compute set
 // ================================================================================================
 
-void PipelineCache::Impl::QueueBuild(BuildPriority priority, std::function<void()> job) {
+bool PipelineCache::Impl::QueueBuild(BuildPriority priority, std::function<void()> job) {
     Common::ThreadWorker* const pool = workers ? workers.get() : async_workers.get();
     if (pool == nullptr || stopping.load()) {
-        return;
+        return false; // not accepted: the caller undoes what it counted for the job
     }
     {
         std::scoped_lock lock{build_mutex};
@@ -587,6 +588,7 @@ void PipelineCache::Impl::QueueBuild(BuildPriority priority, std::function<void(
     }
     // One runner per job; each runner takes the most urgent job queued when it starts.
     pool->QueueWork([this] { RunNextBuild(); });
+    return true;
 }
 
 void PipelineCache::Impl::RunNextBuild() {
@@ -677,6 +679,14 @@ void PipelineCache::Impl::PrepareSideFiles() {
             }
             if (result.status == Disk::LoadStatus::Rejected) {
                 store->clear(); // a damaged header: the file is rebuilt from scratch
+            }
+            // EDEN_NX2_NVN_FIRST_START_EAGER=0: keep the idle queue on a first start too (comparisons).
+            const char* eager_env = std::getenv("EDEN_NX2_NVN_FIRST_START_EAGER");
+            if (store->empty() && !(eager_env != nullptr && eager_env[0] == '0')) {
+                first_start = true;
+                VideoCore::PipelineReadiness::first_start = true;
+                LOG_INFO(Render_Vulkan, "[nvn] shader store empty: first start, creation-time compute compiles run "
+                         "eagerly this session (EDEN_NX2_NVN_COMPUTE_AT_CREATE=idle)");
             }
             if (Disk::PrepareSideFile(store_path, Disk::EncodeShaderStoreHeader(), result) &&
                 store_appender.Open(store_path)) {
@@ -1027,7 +1037,7 @@ void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
         // Its own pool, every hardware thread but two: nothing else runs before the first frame (the shared preload pool has
         // half of them: ~11 programs/s, 7 minutes for Kirby's ~4700 on the first boot).
         const size_t pool_threads = static_cast<size_t>(
-            (std::max<s64>)(2, static_cast<s64>(std::thread::hardware_concurrency()) - 2));
+            (std::max<s64>)(1, static_cast<s64>(std::thread::hardware_concurrency()) - 2));   // two threads always left free (one on a 2-thread PC)
         Common::ThreadWorker pool(pool_threads, "NvnPrecompile");
         LOG_INFO(Render_Vulkan, "[nvn] precompile: {} compute programs of the shader store before the first frame on {} "
                  "threads (EDEN_NX2_NVN_PRECOMPILE=1)", todo.size(), pool_threads);

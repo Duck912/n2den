@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 
+#include "video_core/pipeline_readiness.h"
 #include "common/boot_counter.h"
 #include "common/diag_request.h"
 #include "common/emu_counters.h"
@@ -2906,6 +2907,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
         if (awaiting_async) {
             // The pipeline is compiling on a worker: skip the draw, ask again with the next one.
             ++counters.draws_skipped_async;
+            VideoCore::PipelineReadiness::skipped_draws.fetch_add(1, std::memory_order_relaxed);
             if (VC::PreRec::Detail::ra_ahead) [[unlikely]] {
                 // Record-ahead tripwire: today the draw may find the pipeline ready later.
                 impl.RaLatch(RaCheck::PipelineNotReady, mode, element_count,
