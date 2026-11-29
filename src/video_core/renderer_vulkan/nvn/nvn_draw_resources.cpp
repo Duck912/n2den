@@ -805,8 +805,11 @@ DrawResources::Scratch* DrawResources::FindScratch(const Storage& storage) {
     return nullptr;
 }
 
-DrawResources::Scratch* DrawResources::GetScratch(const Storage& source, u32 slot) {
+DrawResources::Scratch* DrawResources::GetScratch(const Storage& source, u32 slot, bool storage_read) {
     for (Scratch& scratch : scratch_images) {
+        if (((scratch.storage->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) != storage_read) {
+            continue;
+        }
         const Storage& s = *scratch.storage;
         if (scratch.slot == slot && s.host.format == source.host.format && s.type == source.type &&
             s.extent.width == source.extent.width && s.extent.height == source.extent.height &&
@@ -831,6 +834,9 @@ DrawResources::Scratch* DrawResources::GetScratch(const Storage& source, u32 slo
     storage->create_flags |= source.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     storage->usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                      VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (storage_read) {
+        storage->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     // Feedback scratch images get their own allocation (EDEN_NX2_NVN_SCRATCH_DEDICATED=0: shared
     // blocks). Fast Fusion lost the device on about one boot in five: Aftermath showed a ROP write
     // refused (illegal access, not a translation fault) inside a fresh scratch sub-allocated in a

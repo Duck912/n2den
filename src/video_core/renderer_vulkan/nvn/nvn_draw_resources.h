@@ -525,7 +525,7 @@ struct DrawResources {
     u64 next_scratch_serial{0x8000'0000'0000'0000ull};
     /// A scratch image of the shape of `source`; `slot` tells apart the scratches of one draw.
     /// Created lazily, kept for the context's lifetime. Null when it cannot be created.
-    Scratch* GetScratch(const Storage& source, u32 slot);
+    Scratch* GetScratch(const Storage& source, u32 slot, bool storage_read);
     /// The scratch whose image is `storage` (null when it is not one).
     Scratch* FindScratch(const Storage& storage);
     /// A scratch image of one texel of `source`'s format and the type a shader samples it as: a

@@ -1657,7 +1657,12 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                                     }
                                 }
                             }
-                            if (is_image || s.samples != VK_SAMPLE_COUNT_1_BIT) {
+                            // Read-only image loads can use a pre-draw snapshot just like a
+                            // sampled texture. Writes/atomics cannot: they must reach the original.
+                            const bool storage_read = is_image && !binding.is_written && !depth &&
+                                impl.device.IsFormatSupported(s.host.format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, FormatType::Optimal) &&
+                                impl.device.IsFormatSupported(key.format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, FormatType::Optimal);
+                            if ((is_image && !storage_read) || s.samples != VK_SAMPLE_COUNT_1_BIT) {
                                 ++counters.feedback_unsupported;
                                 host->HostUnsupported(
                                     "Draw", fmt::format("render target {:#x} is also bound as a {} in "
@@ -1668,14 +1673,15 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                             } else {
                                 DrawPlan::FeedbackCopy* entry = nullptr;
                                 for (DrawPlan::FeedbackCopy& existing : plan.feedback) {
-                                    if (existing.source == texture->storage) {
+                                    if (existing.source == texture->storage && existing.retype_layers == 0 &&
+                                        ((existing.scratch->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) == storage_read) {
                                         entry = &existing;
                                         break;
                                     }
                                 }
                                 if (!entry) {
                                     DrawResources::Scratch* made = resources.GetScratch(
-                                        s, static_cast<u32>(plan.feedback.size()));
+                                        s, static_cast<u32>(plan.feedback.size()), storage_read);
                                     if (made) {
                                         plan.feedback.push_back({texture->storage, made->storage,
                                                                  made->texture, key.base_level,
@@ -1697,7 +1703,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                                     view_texture = entry->scratch_texture.get();
                                     scratch = true;
                                     bound = true;
-                                    wanted = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                    wanted = storage_read ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                                     plan.UseImage(entry->scratch, wanted);
                                 } else {
                                     ++counters.feedback_unsupported;
@@ -2443,8 +2449,8 @@ void DrawContext::PruneFreshFeedback(DrawPlan& plan) {
     constexpr u32 kFragmentStage = 1; // NVN stage order (nvn_pipeline_impl.h STAGE_FRAGMENT)
     const bool program_ok = !reuse_same_program || stages[kFragmentStage].program_serial == feedback_copy_program;
     std::erase_if(plan.feedback, [&](const DrawPlan::FeedbackCopy& copy) {
-        if (copy.retype_layers != 0) {
-            return false;
+        if (copy.retype_layers != 0 || (copy.scratch->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
+            return false; // storage feedback reads the contents immediately before this draw
         }
         const DrawResources::Scratch* record = resources.FindScratch(*copy.scratch);
         if (reuse != 0 && program_ok && record != nullptr && feedback_reuse_count < reuse &&
