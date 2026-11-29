@@ -712,6 +712,11 @@ bool DrawContext::RunUpscale(const UpscaleJob& job, const char*& stage) {
             backend, job.input_rect.width, job.input_rect.height, job.output_rect.width,
             job.output_rect.height);
     }
+    if (force_network_stage != 0 && job.host_inputs && !job.game_dlss) {
+        // EDEN_NX2_NVN_NETWORK_AFTER_DLSS (nvn_compute.cpp): the game's DLSS already made the frame.
+        backend = force_network_stage == 1 ? VideoCore::Upscaler::Backend::Fsr
+                                           : VideoCore::Upscaler::Backend::Bilinear;
+    }
     const bool dlss_requested = backend == VideoCore::Upscaler::Backend::Dlss ||
                                 backend == VideoCore::Upscaler::Backend::Dlaa;
     bool dlaa_input_too_large = false;

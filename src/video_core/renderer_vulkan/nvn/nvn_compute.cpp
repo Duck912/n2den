@@ -11,6 +11,8 @@
 //   * the shader's texture handle words live in that bank, so the pipeline cache's texture oracle
 //     classifies them with the program's tables (ComputeOracle).
 
+#include <filesystem>
+#include <string_view>
 #include <cmath>
 #include <algorithm>
 #include <array>
@@ -236,10 +238,36 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
     // second DLSS over an already resolved, unjittered picture only adds a one-pixel checker.
     // (With the Resolution setting active the network's 1:1 step is a copy instead, RunUpscale.)
     const bool after_game_dlss = impl.dlss_upscaled_since_present && !scale.Active();
-    const bool replacement_wanted = !after_game_dlss &&
-                                    VideoCore::Upscaler::SelectHlePassPrecedence(
-                                        backend, requested, scale.Active(), false)
-                                        .replace_game_network;
+    // EDEN_NX2_NVN_NETWORK_AFTER_DLSS=fsr1|bilinear (experiment, weaker GPUs): after the game's own DLSS call the
+    // network's upscale (XC:DE: 1080p -> 4K, ~3.7 ms on an RTX 5080) is replaced by that cheap stage instead of
+    // running as the game ships it. EDEN_NX2_NVN_NETWORK_AFTER_DLSS_FILE=<path>: only while that file exists.
+    static const u8 after_dlss_stage = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_NETWORK_AFTER_DLSS");
+        if (v == nullptr) {
+            return u8{0};
+        }
+        const std::string_view value{v};
+        return value == "fsr1" ? u8{1} : value == "bilinear" ? u8{2} : u8{0};
+    }();
+    static const char* const after_dlss_file = std::getenv("EDEN_NX2_NVN_NETWORK_AFTER_DLSS_FILE");
+    static u32 after_dlss_calls = 0;
+    static bool after_dlss_file_on = false;
+    if (after_dlss_stage != 0 && after_dlss_file != nullptr && (after_dlss_calls++ & 63) == 0) {
+        std::error_code ec;
+        const bool on = std::filesystem::exists(after_dlss_file, ec);
+        if (on != after_dlss_file_on) {
+            LOG_INFO(Render_Vulkan, "[nvn] network after game DLSS: {} (flag file)", on ? "replaced" : "the game's");
+        }
+        after_dlss_file_on = on;
+    }
+    const bool replace_after_dlss =
+        after_game_dlss && after_dlss_stage != 0 && (after_dlss_file == nullptr || after_dlss_file_on);
+    force_network_stage = replace_after_dlss ? after_dlss_stage : u8{0};
+    const bool replacement_wanted = replace_after_dlss ||
+                                    (!after_game_dlss &&
+                                     VideoCore::Upscaler::SelectHlePassPrecedence(
+                                         backend, requested, scale.Active(), false)
+                                         .replace_game_network);
     const auto log_skip = [](u64 hash, std::string_view reason, const auto& details) {
         static Common::BootCounter boot;
         static std::set<std::pair<u64, std::string_view>> logged;

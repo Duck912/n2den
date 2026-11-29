@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -47,5 +48,12 @@ static_assert(TABLE_SPAN_LAYOUT_OFFSET % 16 == 0);
     Bindings binding;
     return EmitSPIRV(profile, {}, program, binding);
 }
+
+/// EDEN_NX2_NVN_HMMA_DIRECT (cooperative half-matrix multiplies straight from registers) uses NVIDIA's
+/// element order: the pipeline cache tells the emitter the device's vendor, and the path is used only on
+/// NVIDIA (0x10DE). Call before translating.
+void SetHmmaDirectVendor(u32 vendor_id);
+/// The direct-HMMA settings in effect, for the translation key ("" when off).
+[[nodiscard]] std::string HmmaTranslationKey();
 
 } // namespace Shader::Backend::SPIRV

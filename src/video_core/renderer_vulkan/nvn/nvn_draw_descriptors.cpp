@@ -6,6 +6,7 @@
 // the driver/handle constant banks, and pushing/allocating the descriptor set.
 
 #include <unordered_set>
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include "common/logging.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "video_core/buffer_cache/raw_coverage.h"
+#include "video_core/nvn/state_layouts.h"
 #include "video_core/nvn/prerec_probe.h"
 #include "video_core/nvn/shader/nvn_handle_program.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
@@ -30,6 +32,50 @@
 
 namespace Vulkan::Nvn {
 namespace {
+
+// EDEN_NX2_NVN_FEEDBACK_STATS=1 (diagnostic): every 600 presents, the feedback copies of the window by shape: the
+// sampled target's size and format, colour or depth, the colour slots it is bound to with their channel masks for that
+// draw (0 = the draw does not write the target), and whether the sampled level/layer is the one rendered to.
+struct FeedbackStats {
+    std::unordered_map<std::string, u64> events;
+    u64 draws_with_feedback{};
+    u64 sources{};
+    u64 last_report{};
+};
+bool FeedbackStatsOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_FEEDBACK_STATS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+FeedbackStats& FeedbackStatsData() {
+    static FeedbackStats stats;
+    return stats;
+}
+bool FeedbackStatsMaybeReport(u64 presents) {
+    FeedbackStats& st = FeedbackStatsData();
+    if (presents < st.last_report + 600) {
+        return false;
+    }
+    const u64 frames = presents - st.last_report;
+    st.last_report = presents;
+    std::vector<std::pair<u64, std::string>> rows;
+    for (const auto& [k, v] : st.events) {
+        rows.emplace_back(v, k);
+    }
+    std::sort(rows.rbegin(), rows.rend());
+    LOG_INFO(Render_Vulkan, "[nvn] feedback stats ({} presents): {:.1f} draws/present with feedback, {:.1f} sources/present",
+             frames, static_cast<double>(st.draws_with_feedback) / frames, static_cast<double>(st.sources) / frames);
+    for (size_t i = 0; i < rows.size() && i < 14; ++i) {
+        LOG_INFO(Render_Vulkan, "[nvn] feedback stats  {:8.1f}/present  {}", static_cast<double>(rows[i].first) / frames,
+                 rows[i].second);
+    }
+    st.events.clear();
+    st.draws_with_feedback = 0;
+    st.sources = 0;
+    return true;
+}
 
 constexpr u64 MAX_UNIFORM_RANGE = 65536;
 constexpr u64 ZERO_SIZE_RANGE_MAX = u64{8} << 20; // longest range of a size-0 storage entry
@@ -1573,6 +1619,23 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
                             {
                                 const bool real = TargetOverlapsView(s, key);
                                 ++(real ? counters.feedback_overlapping : counters.feedback_disjoint);
+                                if (FeedbackStatsOn()) {
+                                    std::string slots;
+                                    for (u32 t = 0; t < color_target_count; ++t) {
+                                        if (color_targets[t].texture && color_targets[t].texture->storage.get() == &s) {
+                                            slots += fmt::format("{}c{}:m{:x}", slots.empty() ? "" : ",", t,
+                                                                 VC::ChannelMaskState::Channels(fixed.channel_mask, static_cast<s32>(t)));
+                                        }
+                                    }
+                                    if (depth_target.texture && depth_target.texture->storage.get() == &s) {
+                                        slots += slots.empty() ? "depth" : ",depth";
+                                    }
+                                    ++FeedbackStatsData().events[fmt::format(
+                                        "{}x{} fmt {} {} targets {} of {} sampled L{} {} {}", s.extent.width, s.extent.height,
+                                        static_cast<int>(s.host.format), (s.host.depth || s.host.stencil) ? "depth" : "colour",
+                                        slots, color_target_count, key.base_level, real ? "overlap" : "disjoint",
+                                        is_image ? "image" : "texture")];
+                                }
                                 if (Debug::Get().feedback_log && feedback_logged++ < 40) {
                                     LOG_INFO(Render_Vulkan,
                                              "[nvn] feedback: {}x{}x{} levels {} layers {} format {} samples {}; "
@@ -2211,6 +2274,30 @@ bool DrawContext::TargetOverlapsView(const Storage& storage, const ViewKey& key)
 }
 
 void DrawContext::RecordFeedbackCopies(DrawPlan& plan) {
+    if (!plan.feedback.empty()) {
+        feedback_reuse_count = 0; // EDEN_NX2_NVN_FEEDBACK_REUSE: the next draws may reuse these copies
+        feedback_copy_program = stages[1].program_serial; // the fragment program that made them
+    }
+    if (FeedbackStatsOn() && !plan.feedback.empty()) {
+        FeedbackStats& st = FeedbackStatsData();
+        ++st.draws_with_feedback;
+        st.sources += plan.feedback.size();
+        const u64 before = FeedbackStatsData().last_report;
+        if (FeedbackStatsMaybeReport(impl.presents_recorded)) {
+            const double frames = static_cast<double>(impl.presents_recorded - before);
+            std::string causes;
+            for (size_t i = 0; i < feedback_passend_causes.size(); ++i) {
+                if (feedback_passend_causes[i] != 0) {
+                    causes += fmt::format(" {} {:.1f}", BreakCauseName(static_cast<BreakCause>(i)),
+                                          static_cast<double>(feedback_passend_causes[i]) / frames);
+                }
+            }
+            LOG_INFO(Render_Vulkan, "[nvn] feedback stats  epoch moves per present: game barriers {:.1f}, target changes {:.1f}; pass ends by cause:{}",
+                     static_cast<double>(feedback_epoch_bumps[0]) / frames, static_cast<double>(feedback_epoch_bumps[1]) / frames, causes);
+            feedback_epoch_bumps = {};
+            feedback_passend_causes = {};
+        }
+    }
     GpuProf::Flight* const prof = plan.feedback.empty() ? nullptr : ProfFlight();
     const GpuProf::Scope prof_scope{
         prof, prof ? host->HostCmd() : vk::CommandBuffer{},
@@ -2326,11 +2413,48 @@ void DrawContext::RecordFeedbackCopies(DrawPlan& plan) {
 }
 
 void DrawContext::PruneFreshFeedback(DrawPlan& plan) {
+    // EDEN_NX2_NVN_FEEDBACK_REUSE=<n> (experiment): a scratch copy made earlier in this render pass is reused for up
+    // to n draws although the pass wrote the target since (the draws see the target as it was at the copy, not their
+    // predecessors' writes). Measures what the per-draw copies cost; not exact rendering.
+    static const u32 reuse_env = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_FEEDBACK_REUSE");
+        return v != nullptr ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    // EDEN_NX2_NVN_FEEDBACK_REUSE_FILE=<path> (A/B experiment): the reuse is on only while that file exists,
+    // checked every 1024 calls, so one session can compare both.
+    static const char* const reuse_file = std::getenv("EDEN_NX2_NVN_FEEDBACK_REUSE_FILE");
+    static u32 reuse_calls = 0;
+    static bool reuse_file_on = false;
+    if (reuse_file != nullptr && (reuse_calls++ & 1023) == 0) {
+        std::error_code ec;
+        const bool on = std::filesystem::exists(reuse_file, ec);
+        if (on != reuse_file_on) {
+            LOG_INFO(Render_Vulkan, "[nvn] feedback reuse {} (flag file)", on ? "on" : "off");
+        }
+        reuse_file_on = on;
+    }
+    const u32 reuse = reuse_file != nullptr ? (reuse_file_on ? reuse_env : 0u) : reuse_env;
+    // EDEN_NX2_NVN_FEEDBACK_REUSE_PROGRAM=1: reuse only for draws of the fragment program that made the copies (the
+    // grass's many draws share theirs); any other effect that samples its targets gets a fresh, exact copy.
+    static const bool reuse_same_program = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_FEEDBACK_REUSE_PROGRAM");
+        return v != nullptr && v[0] == '1';
+    }();
+    constexpr u32 kFragmentStage = 1; // NVN stage order (nvn_pipeline_impl.h STAGE_FRAGMENT)
+    const bool program_ok = !reuse_same_program || stages[kFragmentStage].program_serial == feedback_copy_program;
     std::erase_if(plan.feedback, [&](const DrawPlan::FeedbackCopy& copy) {
         if (copy.retype_layers != 0) {
             return false;
         }
         const DrawResources::Scratch* record = resources.FindScratch(*copy.scratch);
+        if (reuse != 0 && program_ok && record != nullptr && feedback_reuse_count < reuse &&
+            record->copied.Serves(copy.source, this, record->copied.epoch,
+                                  {copy.level, copy.levels, copy.layer, copy.layers}) &&
+            !host->HostNeedsCommands(*copy.source, false)) {
+            ++feedback_reuse_count;
+            ++counters.feedback_skipped;
+            return true;
+        }
         if (!record ||
             !record->copied.Serves(copy.source, this, render_target_epoch.value,
                                    {copy.level, copy.levels, copy.layer, copy.layers})) {

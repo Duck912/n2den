@@ -469,6 +469,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
       host_info{MakeHostInfo(device_, profile)} {
     try_generation_at_init = Common::DiagRequest::TrySwitchGeneration();
     const VkPhysicalDeviceProperties props = device.GetPhysical().GetProperties();
+    Shader::Backend::SPIRV::SetHmmaDirectVendor(props.vendorID);
     disk_header.revision = options.revision;
     disk_header.vendor_id = props.vendorID;
     disk_header.device_id = props.deviceID;

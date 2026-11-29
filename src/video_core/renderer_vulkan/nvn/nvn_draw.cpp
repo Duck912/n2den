@@ -374,6 +374,7 @@ bool DrawContext::Handle(const VC::RecordHeader* header) {
     case Op::Barrier:
         // A barrier is the game's texture/fragment ordering point: scratch copies of sampled
         // render targets made before it are not current after it.
+        ++feedback_epoch_bumps[0];
         render_target_epoch.OnBarrier();
         // NVN orders later draws after the shader writes (storage buffers, storage images, raw
         // global memory) of earlier ones only when the game asks. Vulkan has no such order inside a
@@ -813,6 +814,7 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
             return;
         }
     }
+    ++feedback_epoch_bumps[1];
     render_target_epoch.OnTargetChange();
     EndPass(BreakCause::SetRenderTargets);
     const auto resolve = [&](const VC::RenderTargetRef& ref) {
@@ -1405,6 +1407,9 @@ void DrawContext::EndPass(BreakCause cause) {
     const ReplayPhases::Scope phase{ReplayPhases::Phase::EndPass};
     // Anything but the break of a feedback copy (which copies right away) may be followed by a
     // write to a sampled render target: copies made so far are not current any more.
+    if (cause != BreakCause::FeedbackCopy) {
+        ++feedback_passend_causes[static_cast<size_t>(cause) & 63];
+    }
     render_target_epoch.OnPassEnd(cause == BreakCause::FeedbackCopy);
     // Staged vertex copies serve later passes of the command buffer only across breaks that cannot
     // change pool memory (nvn_vertex_stage.h); ops recorded outside a pass end here too.

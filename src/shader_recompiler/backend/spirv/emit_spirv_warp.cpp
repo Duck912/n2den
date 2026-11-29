@@ -4,6 +4,11 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <string>
+#include <array>
+#include <vector>
+#include <cstdlib>
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
@@ -527,6 +532,113 @@ Id HalfMatrixMultiplyAddCooperative(EmitContext& ctx, Id a, Id b, Id c) {
     barrier(); // The next multiply's stores must not overtake these reads
     return ctx.OpCompositeConstruct(ctx.U32[2], d0, d1);
 }
+
+// EDEN_NX2_NVN_HMMA_DIRECT=1 (experiment): the cooperative multiply without the scratch round trip. Each lane puts its
+// fragment halves straight into the matrices' elements (OpCompositeInsert) and reads the result's back
+// (OpCompositeExtract). Vulkan leaves the per-invocation element order to the implementation (see HmmaOrder below);
+// a wrong order shows as a noisy network output. XC:DE's network dispatch: 3.66 ms -> 2.8 ms on an RTX 5080.
+// Only on NVIDIA (SetHmmaDirectVendor, from the pipeline cache's device): the element order below is NVIDIA's.
+std::atomic<bool> g_hmma_vendor_nvidia{false};
+bool HmmaDirectRequested() {
+    static const bool on = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_HMMA_DIRECT");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+bool HmmaDirect() {
+    return HmmaDirectRequested() && g_hmma_vendor_nvidia.load(std::memory_order_relaxed);
+}
+// EDEN_NX2_NVN_HMMA_INLINE=1 (with HMMA_DIRECT): the direct body at every call site. The shared helper is a real
+// subroutine on NVIDIA (one HMMA instruction behind a CALL, thousands of register moves around the calls); the
+// direct body is small enough to inline without the compile-time cost of the inlined shuffle version.
+bool HmmaInline() {
+    static const bool on = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_HMMA_INLINE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+// EDEN_NX2_NVN_HMMA_ORDER=<A>,<B>,<C>,<D> (with HMMA_DIRECT): which fragment half goes to matrix element i, as digit
+// strings. The default is the order measured on NVIDIA (RTX 50, driver 616, 2026-11-29: XC:DE's NDSR network gave a
+// clean picture only with it): A keeps a row's two k halves together, "01452367" = (row r, k lo), (row r, k hi),
+// (row r+8, k lo), (row r+8, k hi); B, C and D are in fragment order. The PTX order "01234567" for A gave noise.
+// Other vendors order their elements differently: this path is for NVIDIA only.
+struct HmmaOrder {
+    std::array<u32, 8> a{0, 1, 4, 5, 2, 3, 6, 7};
+    std::array<u32, 4> b{0, 1, 2, 3};
+    std::array<u32, 4> c{0, 1, 2, 3};
+    std::array<u32, 4> d{0, 1, 2, 3};
+};
+const HmmaOrder& HmmaOrderSetting() {
+    static const HmmaOrder order = [] {
+        HmmaOrder o;
+        const char* v = std::getenv("EDEN_NX2_NVN_HMMA_ORDER");
+        if (v == nullptr) {
+            return o;
+        }
+        const std::string text{v};
+        std::vector<std::string> parts;
+        size_t start = 0;
+        for (size_t i = 0; i <= text.size(); ++i) {
+            if (i == text.size() || text[i] == ',') {
+                parts.push_back(text.substr(start, i - start));
+                start = i + 1;
+            }
+        }
+        const auto fill = [](const std::string& digits, auto& out) {
+            if (digits.size() != out.size()) {
+                return;
+            }
+            for (size_t i = 0; i < out.size(); ++i) {
+                out[i] = static_cast<u32>(digits[i] - '0') % static_cast<u32>(out.size());
+            }
+        };
+        if (parts.size() > 0) fill(parts[0], o.a);
+        if (parts.size() > 1) fill(parts[1], o.b);
+        if (parts.size() > 2) fill(parts[2], o.c);
+        if (parts.size() > 3) fill(parts[3], o.d);
+        return o;
+    }();
+    return order;
+}
+
+Id HalfMatrixMultiplyAddDirect(EmitContext& ctx, Id a, Id b, Id c) {
+    const HmmaOrder& order = HmmaOrderSetting();
+    const Id half2{ctx.TypeVector(ctx.coopmat_f16, 2)};
+    const auto halves = [&](Id composite, u32 words) {
+        std::vector<Id> out;
+        for (u32 i = 0; i < words; ++i) {
+            const Id pair{ctx.OpBitcast(half2, ctx.OpCompositeExtract(ctx.U32[1], composite, i))};
+            out.push_back(ctx.OpCompositeExtract(ctx.coopmat_f16, pair, 0U));
+            out.push_back(ctx.OpCompositeExtract(ctx.coopmat_f16, pair, 1U));
+        }
+        return out;
+    };
+    const auto build = [&](size_t type, const std::vector<Id>& elements, const auto& perm) {
+        Id matrix{ctx.OpCompositeConstruct(ctx.coopmat_types[type], elements[0])};
+        for (u32 i = 0; i < elements.size(); ++i) {
+            matrix = ctx.OpCompositeInsert(ctx.coopmat_types[type], elements[perm[i]], matrix, i);
+        }
+        return matrix;
+    };
+    const Id matrix_a{build(0, halves(a, 4), order.a)};
+    const Id matrix_b{build(1, halves(b, 2), order.b)};
+    const Id matrix_c{build(2, halves(c, 2), order.c)};
+    const std::array mul_operands{matrix_a, matrix_b, matrix_c};
+    const Id matrix_d{
+        ctx.OpExtInst(ctx.coopmat_types[2], ctx.coopmat_glsl, CoopMarker::MulAdd, mul_operands)};
+    // Result half h of the fragment is the matrix element e with order.d[e] == h.
+    std::array<Id, 4> out_half{};
+    for (u32 e = 0; e < 4; ++e) {
+        out_half[order.d[e]] = ctx.OpCompositeExtract(ctx.coopmat_f16, matrix_d, e);
+    }
+    const auto pack = [&](u32 first) {
+        return ctx.OpBitcast(ctx.U32[1], ctx.OpCompositeConstruct(half2, out_half[first], out_half[first + 1]));
+    };
+    return ctx.OpCompositeConstruct(ctx.U32[2], pack(0), pack(2));
+}
 } // Anonymous namespace
 
 // The body exists once per module. Inlined at each of the hundreds of call sites of a network
@@ -539,14 +651,40 @@ void DefineHalfMatrixMultiplyAddFunction(EmitContext& ctx) {
     const Id b{ctx.OpFunctionParameter(ctx.U32[2])};
     const Id c{ctx.OpFunctionParameter(ctx.U32[2])};
     ctx.AddLabel();
-    ctx.OpReturnValue(ctx.uses_cooperative_matrix ? HalfMatrixMultiplyAddCooperative(ctx, a, b, c)
-                                                  : HalfMatrixMultiplyAddShuffle(ctx, a, b, c));
+    ctx.OpReturnValue(!ctx.uses_cooperative_matrix ? HalfMatrixMultiplyAddShuffle(ctx, a, b, c)
+                      : HmmaDirect()                 ? HalfMatrixMultiplyAddDirect(ctx, a, b, c)
+                                                     : HalfMatrixMultiplyAddCooperative(ctx, a, b, c));
     ctx.OpFunctionEnd();
 }
 
 Id EmitHalfMatrixMultiplyAdd16816(EmitContext& ctx, Id a, Id b, Id c) {
+    if (HmmaInline() && ctx.uses_cooperative_matrix && HmmaDirect()) {
+        return HalfMatrixMultiplyAddDirect(ctx, a, b, c);
+    }
     const std::array arguments{a, b, c};
     return ctx.OpFunctionCall(ctx.U32[2], ctx.hmma_func, arguments);
+}
+
+void SetHmmaDirectVendor(u32 vendor_id) {
+    g_hmma_vendor_nvidia.store(vendor_id == 0x10DE, std::memory_order_relaxed);
+}
+
+std::string HmmaTranslationKey() {
+    if (!HmmaDirect()) {
+        return {};
+    }
+    const HmmaOrder& o = HmmaOrderSetting();
+    std::string key = "hmma_direct=1";
+    key += HmmaInline() ? " hmma_inline=1" : "";
+    key += " hmma_order=";
+    for (const u32 i : o.a) key += static_cast<char>('0' + i);
+    key += ',';
+    for (const u32 i : o.b) key += static_cast<char>('0' + i);
+    key += ',';
+    for (const u32 i : o.c) key += static_cast<char>('0' + i);
+    key += ',';
+    for (const u32 i : o.d) key += static_cast<char>('0' + i);
+    return key;
 }
 
 } // namespace Shader::Backend::SPIRV

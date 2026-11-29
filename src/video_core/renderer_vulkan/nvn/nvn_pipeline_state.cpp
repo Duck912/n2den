@@ -15,6 +15,7 @@
 #include "common/diag_request.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "video_core/buffer_cache/raw_coverage.h"
 #include "video_core/nvn/state_layouts.h"
 #include "video_core/renderer_vulkan/nvn/nvn_debug.h"
@@ -1471,6 +1472,10 @@ u64 HashTranslationSwitches(const TranslationSwitches& switches) {
     }
     if (switches.strong_global_fence) {
         key += " strong_fence=1";
+    }
+    // Direct HMMA (NVIDIA only): in the text only when on, so other keys stay valid.
+    if (const std::string hmma = Shader::Backend::SPIRV::HmmaTranslationKey(); !hmma.empty()) {
+        key += " " + hmma;
     }
     if (switches.resolution_scaling_active) {
         key += fmt::format(" scale={}/{}/{:08x}/{:08x}", switches.resolution_up_scale,

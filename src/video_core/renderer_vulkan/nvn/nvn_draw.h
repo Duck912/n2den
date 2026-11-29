@@ -958,6 +958,12 @@ private:
     std::set<u64> incompatible_logged; ///< (texture serial, shader type) described once
     std::set<u64> placeholder_logged;  ///< (texture serial, shader type) a typed placeholder was bound for
     GraphicsFixedState fixed{};
+    u32 feedback_reuse_count{}; ///< EDEN_NX2_NVN_FEEDBACK_REUSE (experiment): draws served by the last copies
+    u8 force_network_stage{}; ///< EDEN_NX2_NVN_NETWORK_AFTER_DLSS: 1 FSR1, 2 bilinear for this dispatch
+    u64 feedback_copy_program{}; ///< fragment program of the draw that made the last feedback copies
+    /// EDEN_NX2_NVN_FEEDBACK_STATS: why the feedback epoch moved (game barrier, render target change, pass end by cause).
+    std::array<u64, 2> feedback_epoch_bumps{};
+    std::array<u64, 64> feedback_passend_causes{};
     std::array<VC::BufferRange, MAX_VERTEX_STREAMS> vertex_buffers{};
     struct StencilFace {
         u32 value_mask{0xFF};
