@@ -868,10 +868,34 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         return true;
     }
     case IR::Opcode::SelectU1:
-    case IR::Opcode::SelectU32:
-        if (!build(0) || !build(1) || !build(2)) return false;
+    case IR::Opcode::SelectU32: {
+        // An arm that is not computable as handle math (the register held a float on the other
+        // path: a predicated MOV of the handle becomes a Select whose other arm is whatever the
+        // register kept) takes zero, like an undefined value. The texture instruction only runs on
+        // the path the computable arm belongs to, so the handle is right whenever it is used
+        // (Kirby Air Riders main-menu tab labels sampled texture 0 through the loose search).
+        // EDEN_NX2_HANDLE_SELECT_STRICT=1: both arms must build, as before.
+        static const bool strict = std::getenv("EDEN_NX2_HANDLE_SELECT_STRICT") != nullptr;
+        if (!build(0)) return false;
+        const size_t before_arms = code.size();
+        const bool true_built = build(1);
+        if (!true_built) {
+            code.resize(before_arms);
+            if (strict) return false;
+            emit(Op::Immediate);
+            code.push_back(0);
+        }
+        const size_t before_false = code.size();
+        const bool false_built = build(2);
+        if (!false_built) {
+            code.resize(before_false);
+            if (strict || !true_built) return false;
+            emit(Op::Immediate);
+            code.push_back(0);
+        }
         emit(Op::Select);
         return true;
+    }
     default:
         g_handle_failure = inst->GetOpcode();
         return false;
