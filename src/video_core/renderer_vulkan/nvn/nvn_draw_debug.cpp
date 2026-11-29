@@ -595,6 +595,15 @@ void DrawContext::DebugOnDraw(u32 mode) {
                 floats("ubo1", slot, stages[1].uniform[slot].address, stages[1].uniform[slot].size);
             }
         }
+        // Small storage buffers too (per-instance data such as glyph quads), first 0x400 bytes.
+        for (u32 st = 0; st < 2; ++st) {
+            for (u32 slot = 0; slot < stages[st].storage.size(); ++slot) {
+                const auto& b = stages[st].storage[slot];
+                if (b.address != 0 && b.size <= 0x1000) {
+                    floats(st == 0 ? "ssbo0" : "ssbo1", slot, b.address, b.size);
+                }
+            }
+        }
     }
 }
 
