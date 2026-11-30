@@ -28,7 +28,35 @@
 #include "common/crash_logger.h"
 
 #ifdef _WIN32
+#include <QAbstractNativeEventFilter>
 #include <QScreen>
+#include <windows.h>
+
+static bool RunningUnderWine() {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+}
+
+// Qt 6's qwindows.dll handles WM_POINTER* by calling USER32!GetPointerFrameTouchInfo,
+// which is an unimplemented stub under Wine/Proton (raises EXCEPTION_WINE_STUB 0x80000100)
+// and crashes immediately when a handheld touchscreen is tapped. Filter WM_POINTER*
+// before qwindows dispatches them to QWindowsPointerHandler.
+class WinePointerEventFilter final : public QAbstractNativeEventFilter {
+public:
+    bool nativeEventFilter(const QByteArray& eventType, void* message, qintptr* result) override {
+        if (eventType != "windows_generic_MSG" && eventType != "windows_dispatcher_MSG") {
+            return false;
+        }
+        const auto* msg = static_cast<const MSG*>(message);
+        if (msg != nullptr && msg->message >= 0x0241 && msg->message <= 0x0257) {
+            if (result != nullptr) {
+                *result = 0;
+            }
+            return true;
+        }
+        return false;
+    }
+};
 
 static void OverrideWindowsFont() {
     // Qt5 chooses these fonts on Windows and they have fairly ugly alphanumeric/cyrillic characters
@@ -189,6 +217,10 @@ int main(int argc, char* argv[]) {
 
 #ifdef _WIN32
     OverrideWindowsFont();
+    WinePointerEventFilter wine_pointer_filter;
+    if (RunningUnderWine()) {
+        app.installNativeEventFilter(&wine_pointer_filter);
+    }
 #endif
 
     // Workaround for QTBUG-85409, for Suzhou numerals the number 1 is actually \u3021
