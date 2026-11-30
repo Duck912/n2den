@@ -17,6 +17,7 @@
 #include "common/cityhash.h"
 #include "common/frame_stats.h"
 #include "common/logging.h"
+#include "common/thread.h"
 #include "video_core/pipeline_readiness.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "video_core/load_progress.h"
@@ -1228,13 +1229,24 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
     });
     // Its own pool, every hardware thread but two: nothing else runs before the first frame (the
     // shared preload pool has half of them: ~11 programs/s, 7 minutes for Kirby's ~4700 on the
-    // first boot). Two threads are always left free (one on a 2-thread PC).
-    const size_t pool_threads = static_cast<size_t>(
-        (std::max<s64>)(1, static_cast<s64>(std::thread::hardware_concurrency()) - 2));
+    // first boot). Two threads are always left free (one on a 2-thread PC), and the workers run
+    // below normal priority, so the desktop stays usable during a first start that takes minutes
+    // (CPU priority only: background mode would also slow the driver's cache writes).
+    // EDEN_NX2_NVN_PRECOMPILE_THREADS=N: N workers instead (1 to the hardware thread count).
+    const s64 hardware = (std::max<s64>)(1, static_cast<s64>(std::thread::hardware_concurrency()));
+    size_t pool_threads = static_cast<size_t>((std::max<s64>)(1, hardware - 2));
+    if (const char* value = std::getenv("EDEN_NX2_NVN_PRECOMPILE_THREADS");
+        value != nullptr && *value != '\0') {
+        char* end = nullptr;
+        const long long wanted_threads = std::strtoll(value, &end, 10);
+        if (end != value && *end == '\0' && wanted_threads > 0) {
+            pool_threads = static_cast<size_t>((std::min<s64>)(wanted_threads, hardware));
+        }
+    }
     LOG_INFO(Render_Vulkan,
              "[nvn] precompile: {} compute programs before the first frame on {} threads "
-             "(EDEN_NX2_NVN_PRECOMPILE=1): {} of the shader store, {} of the package only, {} done "
-             "by earlier starts ({}); {}",
+             "(EDEN_NX2_NVN_PRECOMPILE=1, below normal priority, EDEN_NX2_NVN_PRECOMPILE_THREADS): {} "
+             "of the shader store, {} of the package only, {} done by earlier starts ({}); {}",
              todo.size(), pool_threads, from_store, todo.size() - from_store, done_before.size(),
              precompile_log_path.empty() ? std::string{"no log"}
                                          : precompile_log_path.filename().string(),
@@ -1276,6 +1288,7 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
     std::mutex state_mutex; // the log's batch, the probes' times, the wait
     std::condition_variable state_cv;
     std::vector<u64> batch;
+    std::vector<u64> built_hashes; // for precompiled_hashes
     u64 built_count = 0;
     u64 failed_count = 0;
     constexpr size_t LOG_BATCH = 64;
@@ -1298,11 +1311,17 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
             // The program's bytes belong to its job alone and go when it is done.
             pool.QueueWork([&, index, hash = todo[index].hash,
                             program = std::move(todo[index].program)]() mutable {
+                if (!t_precompile_thread) { // this worker's first job
+                    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+                }
                 t_precompile_thread = true;
                 if (!stopped()) {
                     const double create_ms = build(hash, *program);
                     std::scoped_lock lock{state_mutex};
                     ++(create_ms >= 0.0 ? built_count : failed_count);
+                    if (create_ms >= 0.0) {
+                        built_hashes.push_back(hash);
+                    }
                     if (index < probes.size()) {
                         probes[index].first_ms = create_ms;
                     }
@@ -1390,6 +1409,13 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
         // embedder's readiness report is that of a prepared title.
         first_start = false;
         VideoCore::PipelineReadiness::first_start = false;
+    }
+    // What the driver now holds: creations need not compile it again (PrepareCompute).
+    {
+        std::unordered_set<u64> covered = done_before;
+        covered.insert(built_hashes.begin(), built_hashes.end());
+        std::scoped_lock lock{pipeline_mutex};
+        precompiled_hashes = std::move(covered);
     }
     const auto [commit_mib, commit_peak_mib] = ProcessCommitMiB();
     LOG_INFO(Render_Vulkan,

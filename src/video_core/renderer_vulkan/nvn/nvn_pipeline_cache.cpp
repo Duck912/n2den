@@ -710,6 +710,12 @@ PipelineCache::Impl::~Impl() {
                  prepared_compute_queued, compute_recorded_at_use.load(),
                  unrecorded_compute.size(), prepared_compute_skipped_unused);
     }
+    if (prepared_compute_skipped_precompiled != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] pipeline cache: {} creations not compiled at creation (the precompile built "
+                 "them; a first dispatch rebuilds them from the driver's cache)",
+                 prepared_compute_skipped_precompiled);
+    }
     if (list_compute_authority) {
         LOG_INFO(Render_Vulkan,
                  "[nvn] state list compute authority: {} programs not compiled at creation ({} "
@@ -2206,6 +2212,12 @@ void PipelineCache::Impl::PrepareCompute(const StageProgram& program,
                 return;
             }
             unknown_list_programs.insert(program.hash);
+        }
+        if (!network && !list_compute_authority && precompiled_hashes.contains(program.hash)) {
+            // The precompile built it before the first frame: the driver's cache holds it, and a
+            // dispatch rebuilds it from there in milliseconds without keeping a pipeline now.
+            ++prepared_compute_skipped_precompiled;
+            return;
         }
         claim = std::make_shared<PendingKey>();
         claim->outstanding = 1;

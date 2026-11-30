@@ -957,6 +957,13 @@ struct PipelineCache::Impl {
     std::unordered_set<u64> skipped_list_programs;
     /// Replay thread only: programs the list does not know, compiled at creation anyway.
     std::unordered_set<u64> unknown_list_programs;
+    /// Under pipeline_mutex: compute programs the precompile has handed the driver (built by this
+    /// start, or by an earlier one per its log). Without state-list authority (a first start)
+    /// PrepareCompute does not compile them again at creation: those builds would be driver-cache
+    /// hits, but each kept pipeline holds memory (Kirby Air Riders: ~6,300 of them, +6.6 GB of
+    /// commit on the first start). Published before `loader_queued`, so no creation misses it.
+    std::unordered_set<u64> precompiled_hashes;
+    u64 prepared_compute_skipped_precompiled{}; ///< replay thread only
     /// Under pipeline_mutex: created programs recognised as a game's upscaling network
     /// (VideoCore::Upscaler::IsUpscaleNetworkProgram); never skipped by the never-dispatched sets.
     std::unordered_set<u64> network_compute_programs;

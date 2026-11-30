@@ -142,6 +142,7 @@ compute program. Both switches together build the title's package compute progra
 | --- | --- |
 | `EDEN_NX2_NVN_PREPARE=all` with `EDEN_NX2_NVN_PRECOMPILE=1` | Reads every compute stage of the title's package (Kirby Air Riders: the `PARC` catalogue and the `PMAP` entries of its `PDAT` pack) and builds each one on a worker pool before the first frame, largest first. The pipelines are dropped at once; the GPU driver's own cache keeps them. Nothing from the package is written to `nvn_shader_store.bin`. Off by default. |
 | `EDEN_NX2_NVN_CACHE_DIR=<dir>` | Puts the title's NVN cache in `<dir>` (for cold-cache measurements without touching the profile's cache). |
+| `EDEN_NX2_NVN_PRECOMPILE_THREADS=N` | Precompile workers (default: hardware threads minus two). They run below normal priority either way, so the desktop stays usable during the first start. |
 
 - Progress is kept in `nvn_precompiled.k<key>.bin` next to the store: closing the window during the precompile
   exits in about 2 s and the next start resumes; once the log is complete, later starts skip the package read.
@@ -152,6 +153,9 @@ compute program. Both switches together build the title's package compute progra
   (the ten largest programs built again; a few milliseconds each means the driver kept them).
 - Programs that read textures are built again with the dispatch's exact inputs at first use; judge the result by
   the per-program `first dispatch` times in play.
+- On a first start, programs the precompile built are not compiled again when the game creates them (with
+  `EDEN_NX2_NVN_COMPUTE_AT_CREATE` set): the driver's cache already holds them, and keeping thousands of pipelines
+  from creation cost Kirby Air Riders 6.6 GB of commit.
 
 ## 8. Practical notes
 
