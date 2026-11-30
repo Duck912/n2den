@@ -78,9 +78,22 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
         }
         return result;
     }
+    // Into the log as well (stdout is not seen under Wine/Proton): where it faulted, relative to the code buffer, the
+    // nearest fastmem site and the instruction bytes, so the access can be identified from the report alone.
+    const bool in_code = rip_ >= base && rip_ - base <= UINT32_MAX;
+    const auto nearest = in_code && iter != fastmem_patch_info.begin() ? std::prev(iter) : fastmem_patch_info.end();
+    std::string bytes;
+    if (in_code) {
+        for (int i = 0; i < 16; ++i) {
+            bytes += fmt::format("{:02x} ", reinterpret_cast<const u8*>(rip_)[i]);
+        }
+    }
     fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n"
         "Segfault wasn't at a fastmem patch location!\n", rip_);
-    UNREACHABLE(); //("iter != fastmem_patch_info.end()");
+    UNREACHABLE_MSG("dynarmic: fault in JIT code at rip {:016x} (code buffer {:016x}, offset {:#x}{}), not a fastmem "
+                    "site; nearest site before it at offset {:#x}; {} fastmem sites; bytes at rip: {}",
+                    rip_, base, rip_ - base, in_code ? "" : ", outside the buffer",
+                    nearest != fastmem_patch_info.end() ? nearest->rip : 0u, fastmem_patch_info.size(), bytes);
 }
 
 template<std::size_t bitsize, auto callback>
