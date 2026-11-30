@@ -263,10 +263,20 @@ enum {
     CMP_ORD = 7,
 };
 
+/// Whether a 5-byte call/jmp at `ref` reaches `target` with its rel32 displacement. The
+/// displacement is SIGNED: targets 2-4 GiB above the code passed the old unsigned test
+/// ((distance & 0xffffffff) == distance), and Xbyak threw ERR_OFFSET_IS_TOO_BIG (0x10) when the
+/// JIT buffer sat 2-4 GiB below the executable (common under Wine/Proton); targets below the code
+/// always took the long way.
 constexpr bool IsWithin2G(uintptr_t ref, uintptr_t target) noexcept {
-    u64 const distance = target - (ref + 5);
-    return (distance & 0xffff'ffff) == distance;
+    const s64 distance = static_cast<s64>(target - (ref + 5));
+    return static_cast<s64>(static_cast<s32>(distance)) == distance;
 }
+static_assert(IsWithin2G(0x1'0000'0000, 0x1'0000'0005 + 0x7fff'ffff));
+static_assert(!IsWithin2G(0x1'0000'0000, 0x1'0000'0005 + 0x8000'0000)); // 2 GiB above: too far
+static_assert(!IsWithin2G(0x1'0000'0000, 0x1'0000'0005 + 0xffff'ffff)); // the old test said yes
+static_assert(IsWithin2G(0x1'0000'0000, 0x1'0000'0005 - 0x8000'0000));  // below the code: reachable
+static_assert(!IsWithin2G(0x1'0000'0000, 0x1'0000'0005 - 0x8000'0001));
 
 template <typename T>
     requires std::is_pointer_v<T>

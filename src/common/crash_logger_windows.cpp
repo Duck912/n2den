@@ -41,6 +41,7 @@
 #include "common/crash_logger.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/logging.h"
 #include "common/scm_rev.h"
 #include "common/thread.h"
 
@@ -533,6 +534,23 @@ void WriteMiniDump(const SYSTEMTIME& t) {
     CloseHandle(file);
 }
 
+DWORD WINAPI FlushLogThread(LPVOID) {
+    Common::Log::Flush();
+    return 0;
+}
+
+// eden_log.txt is written through a 4 KiB buffer (unless Miscellaneous.flush_line is on), so an
+// early crash cut it off mid-line, e.g. inside LogSettings. Flushing takes the C runtime's file
+// lock, which the crashing thread may hold, so it is the one step here that is not lock-free: it
+// runs after the report is on disk, on its own thread, for at most a second.
+void FlushLogBounded() {
+    const HANDLE thread = CreateThread(nullptr, 64 * 1024, &FlushLogThread, nullptr, 0, nullptr);
+    if (thread != nullptr) {
+        WaitForSingleObject(thread, 1000);
+        CloseHandle(thread);
+    }
+}
+
 // Builds and writes the report. record/context describe the crash (g_record/g_ctx are copies).
 // kind: what led here, for the first line.
 void WriteReport(const char* kind) {
@@ -669,6 +687,8 @@ void WriteReport(const char* kind) {
         }
         WriteFile(err, "\n", 1, &written, nullptr);
     }
+
+    FlushLogBounded();
 
     if (g_dump_enabled) {
         WriteMiniDump(now);

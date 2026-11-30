@@ -136,6 +136,10 @@ void Start();
 /// Explicitly stops the logger thread and flushes the buffers
 void Stop();
 
+/// Writes every backend's buffered lines out (the file backend buffers 4 KiB unless
+/// Miscellaneous.flush_line is on). The crash logger calls it so the log is not cut off.
+void Flush();
+
 /// The global filter will prevent any messages from even being processed if they are filtered.
 void SetGlobalFilter(const Filter& filter);
 void SetColorConsoleBackendEnabled(bool enabled);
