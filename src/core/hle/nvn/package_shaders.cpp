@@ -15,12 +15,14 @@
 #include <cstring>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <fmt/format.h>
 #include <zstd.h>
 
+#include "common/cityhash.h"
 #include "common/logging.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/nvn/package_shaders.h"
@@ -43,6 +45,42 @@ constexpr size_t HEAD_BYTES = 64;
 constexpr size_t HEAD_INPUT_BYTES = size_t{64} << 10;
 constexpr size_t HEAD_RETRY_INPUT_BYTES = size_t{160} << 10;
 constexpr int MAX_DEPTH = 6;
+
+// PARC catalogue (version 4) and PDAT asset pack (version 2), as Kirby Air Riders ships them
+// (Asset/assets.cat with Asset/assets_a000.dat, assets_b000.dat). Layout worked out from that
+// title's own files:
+//   catalogue: "PARC" u32 4 ... +0x18 u8 content_id[32], +0x3c u32 pack_count,
+//              +0x44 u8 pack_id[pack_count][32], sections; the last section runs to the end of
+//              the file: u32 bytes (= 64 * count + 8) u32 count entry[count]
+//   entry:     u32 pack, u32 compressed (1 = one zstd frame, 0 = stored), u64 offset,
+//              u64 stored_bytes, u64 inflated_bytes, u8 sha256[32] (of the stored bytes)
+//   pack:      "PDAT" u32 2 ... +0x18 u8 pack_id[32], the entries' bytes
+// The entries of one pack are consecutive and in offset order. No entry type is stored: an
+// entry is a flatbuffer whose identifier (content bytes 4..8) tells its kind. The shader stages
+// are in the "PMAP" entries, which are the last entries of pack 0. In a PMAP, each stage is an
+// 80-byte header (u32 1, u32 2, u32 control_bytes + code_bytes, ...), the control section, then
+// the code.
+constexpr size_t PARC_HEADER_BYTES = 0x84;
+constexpr size_t PARC_CONTENT_ID = 0x18;
+constexpr size_t PARC_PACK_COUNT = 0x3c;
+constexpr size_t PARC_PACK_IDS = 0x44;
+constexpr size_t PDAT_HEADER_BYTES = 0x38;
+constexpr size_t PDAT_PACK_ID = 0x18;
+constexpr size_t PARC_ID_BYTES = 32;
+constexpr size_t PARC_ENTRY_BYTES = 64;
+constexpr size_t PMAP_STAGE_HEADER_BYTES = 80;
+/// Largest entry read (stored or inflated); the PMAP entries seen are under 2 MiB.
+constexpr u64 PARC_MAX_ENTRY_BYTES = u64{64} << 20;
+/// The pack is read in windows of this size, back to front (one read covers many entries).
+constexpr u64 PARC_WINDOW_BYTES = u64{8} << 20;
+
+struct ParcEntry {
+    u32 pack{};
+    u32 compressed{};
+    u64 offset{};
+    u64 stored{};
+    u64 inflated{};
+};
 
 template <typename T>
 bool Get(std::span<const u8> data, size_t offset, T& out) {
@@ -121,6 +159,32 @@ bool HintsEmbeddedShaders(std::string_view inner) {
     return std::ranges::any_of(hints, [inner](std::string_view hint) {
         return inner.find(hint) != std::string_view::npos;
     });
+}
+
+/// True for the first bytes of a PARC version 4 catalogue and of the PDAT version 2 pack that
+/// is its pack 0.
+bool IsParcPair(std::span<const u8> catalogue, std::span<const u8> pack) {
+    return catalogue.size() >= PARC_HEADER_BYTES && pack.size() >= PDAT_HEADER_BYTES &&
+           HasMagic(catalogue, 0, "PARC") && Word(catalogue, 4) == 4 && HasMagic(pack, 0, "PDAT") &&
+           Word(pack, 4) == 2 && Word(catalogue, PARC_PACK_COUNT) != 0 &&
+           std::memcmp(catalogue.data() + PARC_PACK_IDS, pack.data() + PDAT_PACK_ID,
+                       PARC_ID_BYTES) == 0;
+}
+
+/// The entry table of a whole PARC catalogue (a multiple of PARC_ENTRY_BYTES), or empty: the
+/// section that ends the file, found by its own size and count words.
+std::span<const u8> ParcTable(std::span<const u8> catalogue) {
+    if (catalogue.size() < PARC_HEADER_BYTES + 8 + PARC_ENTRY_BYTES) {
+        return {};
+    }
+    const size_t most = (catalogue.size() - PARC_HEADER_BYTES - 8) / PARC_ENTRY_BYTES;
+    for (size_t count = 1; count <= most && count <= (u32{1} << 26); ++count) {
+        const size_t at = catalogue.size() - count * PARC_ENTRY_BYTES - 8;
+        if (Word(catalogue, at + 4) == count && Word(catalogue, at) == count * PARC_ENTRY_BYTES + 8) {
+            return catalogue.subspan(at + 8);
+        }
+    }
+    return {};
 }
 
 class Inflater {
@@ -319,6 +383,87 @@ public:
         note(fmt::format("parsed, {} stages", scan.stages - before));
     }
 
+    /// A PARC catalogue and its first pack: every stage of the PMAP entries at the end of the
+    /// pack. False when the pair is not this layout (nothing was emitted; the generic scan may
+    /// still look at the files).
+    bool Parc(const FileSys::VirtualFile& catalogue, const FileSys::VirtualFile& pack) {
+        std::vector<u8> head = pack->ReadBytes(PDAT_HEADER_BYTES);
+        std::vector<u8> cat_head = catalogue->ReadBytes(PARC_HEADER_BYTES);
+        scan.bytes_read += head.size() + cat_head.size();
+        if (!IsParcPair(cat_head, head)) {
+            return false;
+        }
+        std::vector<u8> cat;
+        if (!ReadWhole(catalogue, cat)) {
+            return false;
+        }
+        const std::span<const u8> table = ParcTable(cat);
+        if (table.empty()) {
+            ++scan.skipped_containers;
+            return false;
+        }
+        Count("parc");
+        const u64 pack_size = pack->GetSize();
+        const size_t count = table.size() / PARC_ENTRY_BYTES;
+        const auto entry_at = [&](size_t index) {
+            ParcEntry entry;
+            const size_t at = index * PARC_ENTRY_BYTES;
+            (void)Get(table, at, entry.pack);
+            (void)Get(table, at + 4, entry.compressed);
+            (void)Get(table, at + 8, entry.offset);
+            (void)Get(table, at + 16, entry.stored);
+            (void)Get(table, at + 24, entry.inflated);
+            return entry;
+        };
+        // Back from the last entry of pack 0 while the entries are PMAPs.
+        size_t index = count;
+        while (index != 0 && entry_at(index - 1).pack != 0) {
+            --index;
+        }
+        std::vector<u8> window;
+        u64 window_begin = 0;
+        std::vector<u8> content;
+        u64 entries = 0;
+        while (index != 0 && !stopped) {
+            const ParcEntry entry = entry_at(--index);
+            if (entry.pack != 0 || entry.compressed > 1 || entry.stored < 8 ||
+                entry.stored > PARC_MAX_ENTRY_BYTES || entry.inflated > PARC_MAX_ENTRY_BYTES ||
+                entry.offset > pack_size || pack_size - entry.offset < entry.stored) {
+                break;
+            }
+            const u64 end = entry.offset + entry.stored;
+            if (entry.offset < window_begin || end > window_begin + window.size()) {
+                window_begin = end > PARC_WINDOW_BYTES ? end - PARC_WINDOW_BYTES : 0;
+                window_begin = std::min(window_begin, entry.offset);
+                window = pack->ReadBytes(static_cast<size_t>(end - window_begin),
+                                         static_cast<size_t>(window_begin));
+                scan.bytes_read += window.size();
+                if (window.size() != end - window_begin) {
+                    ++scan.skipped_files;
+                    break;
+                }
+            }
+            const std::span<const u8> stored{window.data() + (entry.offset - window_begin),
+                                             static_cast<size_t>(entry.stored)};
+            std::span<const u8> data = stored;
+            if (entry.compressed == 1) {
+                if (Word(stored) != ZSTD_FRAME_MAGIC ||
+                    inflater.Inflate(stored, content) != Inflater::Result::Ok) {
+                    break;
+                }
+                scan.bytes_inflated += content.size();
+                data = content;
+            }
+            if (!HasMagic(data, 4, "PMAP")) {
+                break;
+            }
+            ++entries;
+            Pmap(data);
+        }
+        scan.containers["pmap"] += entries;
+        return true;
+    }
+
     /// EDEN_NX2_NVN_PREPARE_TRACE ("a;b"): log the files whose path contains one of the parts.
     std::vector<std::string> trace;
     bool stopped{};
@@ -385,8 +530,38 @@ private:
         ++scan.containers[kind];
     }
 
-    /// Stage at control offset `c` with its code at `code` (both in `data`).
-    bool Emit(std::span<const u8> data, size_t c, size_t code) {
+    /// Every stage of one PMAP entry.
+    void Pmap(std::span<const u8> data) {
+        size_t c = PMAP_STAGE_HEADER_BYTES;
+        while (!stopped && c <= data.size() && data.size() - c >= CONTROL_MIN_BYTES) {
+            const size_t header = c - PMAP_STAGE_HEADER_BYTES;
+            if (Word(data, c) != CONTROL_MAGIC || Word(data, header) != 1 ||
+                Word(data, header + 4) != 2) {
+                c += 4;
+                continue;
+            }
+            const u64 control_bytes = Word(data, c + 0x30);
+            const u64 code_bytes = Word(data, c + 0x44);
+            if (control_bytes < CONTROL_MIN_BYTES || code_bytes == 0 ||
+                Word(data, header + 8) != control_bytes + code_bytes ||
+                control_bytes + code_bytes > data.size() - c) {
+                ++scan.skipped_containers;
+                c += 4;
+                continue;
+            }
+            const size_t code = c + static_cast<size_t>(control_bytes);
+            if (!Emit(data, c, code, static_cast<size_t>(control_bytes))) {
+                ++scan.skipped_containers;
+            }
+            // The next stage (its own header first) lies after this code.
+            c = (code + static_cast<size_t>(code_bytes) + 3) & ~size_t{3};
+        }
+    }
+
+    /// Stage at control offset `c` with its code at `code` (both in `data`). `control_bytes`:
+    /// the length of the control section when the container gives it (what follows it in the
+    /// container is then not copied).
+    bool Emit(std::span<const u8> data, size_t c, size_t code, size_t control_bytes = SIZE_MAX) {
         if (stopped || c > data.size() || data.size() - c < CONTROL_MIN_BYTES ||
             Word(data, c) != CONTROL_MAGIC) {
             return false;
@@ -398,7 +573,8 @@ private:
             return false;
         }
         std::array<u8, CONTROL_COPY_BYTES> control{};
-        std::memcpy(control.data(), data.data() + c, std::min(CONTROL_COPY_BYTES, data.size() - c));
+        std::memcpy(control.data(), data.data() + c,
+                    std::min({CONTROL_COPY_BYTES, data.size() - c, control_bytes}));
         ++scan.stages;
         if (!visit(stage, control, data.subspan(code, code_size))) {
             stopped = true;
@@ -635,6 +811,15 @@ public:
     }
 };
 
+/// "<x>.cat" names its pack 0 "<x>_a000.dat" in the same folder; empty for another name.
+std::string ParcPackPath(std::string_view lower_path) {
+    static constexpr std::string_view SUFFIX{".cat"};
+    if (!lower_path.ends_with(SUFFIX)) {
+        return {};
+    }
+    return std::string{lower_path.substr(0, lower_path.size() - SUFFIX.size())} + "_a000.dat";
+}
+
 void Collect(const FileSys::VirtualDir& dir, const std::string& prefix,
              std::vector<std::pair<std::string, FileSys::VirtualFile>>& out, int depth) {
     if (!dir || depth > 64) {
@@ -689,9 +874,40 @@ PackageShaderScan ScanPackageShaders(const FileSys::VirtualDir& root,
             scanner.LoadDictionaries(file);
         }
     }
+    // Catalogue and pack pairs (PARC): read through the catalogue, not as files.
+    std::unordered_map<std::string, FileSys::VirtualFile> by_path;
+    for (const auto& [path, file] : files) {
+        by_path.emplace(Lower(path), file);
+    }
+    std::unordered_set<std::string> handled;
+    for (const auto& [path, file] : files) {
+        const std::string lower = Lower(path);
+        const std::string pack_path = ParcPackPath(lower);
+        const auto pack = pack_path.empty() ? by_path.end() : by_path.find(pack_path);
+        if (pack == by_path.end() || scanner.stopped) {
+            continue;
+        }
+        try {
+            if (scanner.Parc(file, pack->second)) {
+                handled.insert(lower);
+                handled.insert(pack_path);
+            }
+        } catch (const std::exception& e) {
+            ++scan.skipped_files;
+            LOG_WARNING(Core, "[nvn] package shader scan: {} skipped ({})", file->GetName(),
+                        e.what());
+        }
+    }
     auto last_note = start;
     size_t done = 0;
     for (const auto& [path, file] : files) {
+        if (scanner.stopped) {
+            break;
+        }
+        if (!handled.empty() && handled.contains(Lower(path))) {
+            ++done;
+            continue;
+        }
         try {
             scanner.File(file, path);
         } catch (const std::exception& e) {
@@ -715,6 +931,68 @@ PackageShaderScan ScanPackageShaders(const FileSys::VirtualDir& root,
     }
     scan.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return scan;
+}
+
+u64 PackageFingerprint(const FileSys::VirtualDir& root) {
+    std::vector<std::pair<std::string, FileSys::VirtualFile>> files;
+    Collect(root, "", files, 0);
+    std::unordered_map<std::string, FileSys::VirtualFile> by_path;
+    for (const auto& [path, file] : files) {
+        by_path.emplace(Lower(path), file);
+    }
+    // In path order, so the result does not depend on the order the directory lists its files.
+    std::vector<std::pair<std::string, std::vector<u8>>> parts;
+    for (const auto& [path, file] : files) {
+        const std::string lower = Lower(path);
+        const std::string pack_path = ParcPackPath(lower);
+        const auto pack = pack_path.empty() ? by_path.end() : by_path.find(pack_path);
+        if (pack == by_path.end()) {
+            continue;
+        }
+        try {
+            const std::vector<u8> cat_head = file->ReadBytes(PARC_HEADER_BYTES);
+            const std::vector<u8> pack_head = pack->second->ReadBytes(PDAT_HEADER_BYTES);
+            if (!IsParcPair(cat_head, pack_head)) {
+                continue;
+            }
+            std::vector<u8> part(cat_head.begin() + PARC_CONTENT_ID,
+                                 cat_head.begin() + PARC_CONTENT_ID + PARC_ID_BYTES);
+            part.insert(part.end(), pack_head.begin() + PDAT_PACK_ID,
+                        pack_head.begin() + PDAT_PACK_ID + PARC_ID_BYTES);
+            const std::array<u64, 2> sizes{file->GetSize(), pack->second->GetSize()};
+            const auto* raw = reinterpret_cast<const u8*>(sizes.data());
+            part.insert(part.end(), raw, raw + sizeof(sizes));
+            parts.emplace_back(lower, std::move(part));
+        } catch (const std::exception&) {
+        }
+    }
+    if (parts.empty()) {
+        // No catalogue with a content id: the file names and sizes stand in (no file is read).
+        // A game update that changes a shader container changes its size.
+        for (const auto& [path, file] : files) {
+            const u64 size = file->GetSize();
+            const auto* raw = reinterpret_cast<const u8*>(&size);
+            parts.emplace_back(Lower(path), std::vector<u8>(raw, raw + sizeof(size)));
+        }
+        if (parts.empty()) {
+            return 0;
+        }
+        std::ranges::sort(parts);
+        u64 hash = 0;
+        for (const auto& [path, part] : parts) {
+            hash = Common::CityHash64WithSeed(path.data(), path.size(), hash);
+            hash = Common::CityHash64WithSeed(reinterpret_cast<const char*>(part.data()),
+                                              part.size(), hash);
+        }
+        return hash != 0 ? hash : 1;
+    }
+    std::ranges::sort(parts);
+    u64 hash = 0;
+    for (const auto& [path, part] : parts) {
+        hash = Common::CityHash64WithSeed(reinterpret_cast<const char*>(part.data()), part.size(),
+                                          hash);
+    }
+    return hash != 0 ? hash : 1;
 }
 
 } // namespace Core::NvnHle

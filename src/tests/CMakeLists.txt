@@ -29,6 +29,7 @@ add_executable(tests
     core/graphics_supervisor.cpp
     core/internal_network/network.cpp
     core/jit_block_cache.cpp
+    core/nvn_package_shaders.cpp
     video_core/native_semaphore.cpp
     video_core/native_shader.cpp
     video_core/n2den_debug_control.cpp

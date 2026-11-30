@@ -376,12 +376,17 @@ using PackageStageVisitor =
 /// Enumerates the stages of the title's package (base and update, as the game mounts them) and
 /// returns a one-line summary for the log. Runs on the calling thread; may take seconds.
 using PackageStageSource = std::function<std::string(const PackageStageVisitor& visit)>;
+/// Identity of the title's package content (it changes with a game update), or 0 when the
+/// package gives none. Reads file headers only. Runs on the calling thread.
+using PackageFingerprintSource = std::function<u64()>;
 
 /// Installed by the HLE runtime when the recorder is created (cleared when it goes away); the
 /// renderer's pipeline cache asks for it when its state list references stages that its local
 /// shader store lacks. Any thread.
-void SetPackageStageSource(u64 title_id, PackageStageSource source);
+void SetPackageStageSource(u64 title_id, PackageStageSource source,
+                           PackageFingerprintSource fingerprint = {});
 /// The source for `title_id`, or an empty function (another title, none installed: tools, tests).
 [[nodiscard]] PackageStageSource GetPackageStageSource(u64 title_id);
+[[nodiscard]] PackageFingerprintSource GetPackageFingerprintSource(u64 title_id);
 
 } // namespace VideoCommon::Nvn

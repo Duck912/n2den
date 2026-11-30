@@ -40,9 +40,17 @@ struct PackageShaderScan {
 /// the containers games ship them in: BNSH (also inside other files, e.g. shader archives and
 /// effect sets), agl's BAHS, NDSR and NDVE, SARC archives of any of these, and zstd frames (with
 /// the title's dictionaries when it has a "ZsDic" pack). Container layouts follow the format
-/// notes of Longshot's contributors (nx2/bake_ds/romenum.py). Unknown or malformed containers
+/// notes of Longshot's contributors (nx2/bake_ds/romenum.py). Also the PARC catalogue / PDAT
+/// asset pack pair (Kirby Air Riders), whose PMAP entries hold the stages: only the catalogue
+/// and the run of PMAP entries at the end of the pack are read. Unknown or malformed containers
 /// are counted and skipped; nothing is written anywhere.
 PackageShaderScan ScanPackageShaders(const FileSys::VirtualDir& root,
                                      const PackageStageVisitor& visit);
+
+/// Identity of the package content under `root` for files that must be redone when the game's
+/// data changes (a game update): a hash of the content ids and sizes in the headers of its PARC
+/// catalogues and their packs (headers only are read); without such a catalogue, a hash of
+/// every file's path and size (nothing is read). 0 = no file at all (identity unknown).
+u64 PackageFingerprint(const FileSys::VirtualDir& root);
 
 } // namespace Core::NvnHle

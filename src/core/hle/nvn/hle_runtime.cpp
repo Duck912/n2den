@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -64,46 +65,66 @@ void InstallPackageStageSource(Core::System& system) {
         return;
     }
     const u64 process_id = process->GetProcessId();
+    // The title's RomFS, then each add-on package's (`add_on` = its id, 0 for the title's own).
+    // Returns why nothing was visited, or an empty string.
+    const auto each_root = [&system, process_id](
+                               const std::function<void(u64 add_on, const FileSys::VirtualDir&)>& fn) {
+        u64 program_id{};
+        std::shared_ptr<Service::FileSystem::SaveDataController> save_data;
+        std::shared_ptr<Service::FileSystem::RomFsController> romfs;
+        if (system.GetFileSystemController().OpenProcess(&program_id, &save_data, &romfs,
+                                                         process_id)
+                .IsError() ||
+            !romfs) {
+            return std::string{"no RomFS registered for the process"};
+        }
+        const FileSys::VirtualFile file = romfs->OpenRomFSCurrentProcess();
+        const FileSys::VirtualDir root = file ? FileSys::ExtractRomFS(file) : nullptr;
+        if (!root) {
+            return std::string{"RomFS not readable"};
+        }
+        fn(0, root);
+        // Add-on packages the loader registered (Switch 2 Editions keep their Switch 2 data,
+        // shaders included, in an add-on: Kirby and the Forgotten Land found 0 of 1183 stages
+        // in the base RomFS alone).
+        auto& fsc = system.GetFileSystemController();
+        // Registered under the program's base id; the RomFS controller may report the
+        // application id instead (an .nx whose application id differs from the program id).
+        std::vector<u64> add_ons = fsc.ListLooseAddOnContent(FileSys::GetBaseTitleID(program_id));
+        if (add_ons.empty()) {
+            add_ons = fsc.ListLooseAddOnContent(
+                FileSys::GetBaseTitleID(system.GetApplicationProcessProgramID()));
+        }
+        for (const u64 add_on : add_ons) {
+            const FileSys::VirtualFile add_on_file = fsc.OpenLooseAddOnContent(add_on);
+            const FileSys::VirtualDir add_on_root =
+                add_on_file ? FileSys::ExtractRomFS(add_on_file) : nullptr;
+            if (add_on_root) {
+                fn(add_on, add_on_root);
+            }
+        }
+        return std::string{};
+    };
     VideoCommon::Nvn::SetPackageStageSource(
         system.GetApplicationProcessProgramID(),
-        [&system, process_id](const VideoCommon::Nvn::PackageStageVisitor& visit) {
-            u64 program_id{};
-            std::shared_ptr<Service::FileSystem::SaveDataController> save_data;
-            std::shared_ptr<Service::FileSystem::RomFsController> romfs;
-            if (system.GetFileSystemController().OpenProcess(&program_id, &save_data, &romfs,
-                                                             process_id)
-                    .IsError() ||
-                !romfs) {
-                return std::string{"no RomFS registered for the process"};
-            }
-            const FileSys::VirtualFile file = romfs->OpenRomFSCurrentProcess();
-            const FileSys::VirtualDir root = file ? FileSys::ExtractRomFS(file) : nullptr;
-            if (!root) {
-                return std::string{"RomFS not readable"};
-            }
-            std::string summary = ScanPackageShaders(root, visit).Summary();
-            // Add-on packages the loader registered (Switch 2 Editions keep their Switch 2 data,
-            // shaders included, in an add-on: Kirby and the Forgotten Land found 0 of 1183 stages
-            // in the base RomFS alone).
-            auto& fsc = system.GetFileSystemController();
-            // Registered under the program's base id; the RomFS controller may report the
-            // application id instead (an .nx whose application id differs from the program id).
-            std::vector<u64> add_ons =
-                fsc.ListLooseAddOnContent(FileSys::GetBaseTitleID(program_id));
-            if (add_ons.empty()) {
-                add_ons = fsc.ListLooseAddOnContent(
-                    FileSys::GetBaseTitleID(system.GetApplicationProcessProgramID()));
-            }
-            for (const u64 add_on : add_ons) {
-                const FileSys::VirtualFile add_on_file = fsc.OpenLooseAddOnContent(add_on);
-                const FileSys::VirtualDir add_on_root =
-                    add_on_file ? FileSys::ExtractRomFS(add_on_file) : nullptr;
-                if (add_on_root) {
-                    summary += fmt::format("; add-on {:016X}: {}", add_on,
-                                           ScanPackageShaders(add_on_root, visit).Summary());
+        [each_root](const VideoCommon::Nvn::PackageStageVisitor& visit) {
+            std::string summary;
+            const std::string failed =
+                each_root([&](u64 add_on, const FileSys::VirtualDir& root) {
+                    const std::string part = ScanPackageShaders(root, visit).Summary();
+                    summary += add_on == 0 ? part : fmt::format("; add-on {:016X}: {}", add_on, part);
+                });
+            return failed.empty() ? summary : failed;
+        },
+        [each_root] {
+            // Every root's identity, in order; 0 when none of them has one.
+            u64 fingerprint = 0;
+            (void)each_root([&](u64, const FileSys::VirtualDir& root) {
+                if (const u64 part = PackageFingerprint(root); part != 0) {
+                    fingerprint = fingerprint * 0x9E3779B97F4A7C15ull + part;
                 }
-            }
-            return summary;
+            });
+            return fingerprint;
         });
 }
 

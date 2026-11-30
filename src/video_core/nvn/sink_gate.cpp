@@ -199,12 +199,20 @@ namespace {
 std::mutex package_source_mutex;
 u64 package_source_title{};
 PackageStageSource package_source;
+PackageFingerprintSource package_fingerprint;
 } // namespace
 
-void SetPackageStageSource(u64 title_id, PackageStageSource source) {
+void SetPackageStageSource(u64 title_id, PackageStageSource source,
+                           PackageFingerprintSource fingerprint) {
     std::scoped_lock lock{package_source_mutex};
     package_source_title = title_id;
     package_source = std::move(source);
+    package_fingerprint = std::move(fingerprint);
+}
+
+PackageFingerprintSource GetPackageFingerprintSource(u64 title_id) {
+    std::scoped_lock lock{package_source_mutex};
+    return package_source_title == title_id ? package_fingerprint : PackageFingerprintSource{};
 }
 
 PackageStageSource GetPackageStageSource(u64 title_id) {
