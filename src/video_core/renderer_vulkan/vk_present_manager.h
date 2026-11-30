@@ -160,7 +160,6 @@ private:
     /// shortly before the deadline on Windows, then a CPU wait). Declared before present_thread,
     /// which may wait on it until it is joined.
     Common::Event pacing_event;
-    std::jthread present_thread;
     bool blit_supported;
     bool storage_supported;
     bool use_present_thread;
@@ -170,6 +169,8 @@ private:
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};
     std::atomic<VkFormat> swapchain_image_format{};
+    // Join the worker before destroying any state used from PresentThread.
+    std::jthread present_thread;
 };
 
 } // namespace Vulkan
