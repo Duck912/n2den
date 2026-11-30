@@ -239,7 +239,7 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
     // (With the Resolution setting active the network's 1:1 step is a copy instead, RunUpscale.)
     const bool after_game_dlss = impl.dlss_upscaled_since_present && !scale.Active();
     // EDEN_NX2_NVN_NETWORK_AFTER_DLSS=fsr1|bilinear (experiment, weaker GPUs): after the game's own DLSS call the
-    // network's upscale (XC:DE: 1080p -> 4K, ~3.7 ms on an RTX 5080) is replaced by that cheap stage instead of
+    // network's upscale (XC:DE: 1080p -> 4K, ~3.7 ms in the original test) is replaced by that cheap stage instead of
     // running as the game ships it. EDEN_NX2_NVN_NETWORK_AFTER_DLSS_FILE=<path>: only while that file exists.
     static const u8 after_dlss_stage = [] {
         const char* v = std::getenv("EDEN_NX2_NVN_NETWORK_AFTER_DLSS");

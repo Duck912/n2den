@@ -536,7 +536,7 @@ Id HalfMatrixMultiplyAddCooperative(EmitContext& ctx, Id a, Id b, Id c) {
 // EDEN_NX2_NVN_HMMA_DIRECT=1 (experiment): the cooperative multiply without the scratch round trip. Each lane puts its
 // fragment halves straight into the matrices' elements (OpCompositeInsert) and reads the result's back
 // (OpCompositeExtract). Vulkan leaves the per-invocation element order to the implementation (see HmmaOrder below);
-// a wrong order shows as a noisy network output. XC:DE's network dispatch: 3.66 ms -> 2.8 ms on an RTX 5080.
+// a wrong order shows as a noisy network output. XC:DE's network dispatch: 3.66 ms -> 2.8 ms in the original test.
 // Only on NVIDIA (SetHmmaDirectVendor, from the pipeline cache's device): the element order below is NVIDIA's.
 std::atomic<bool> g_hmma_vendor_nvidia{false};
 bool HmmaDirectRequested() {
