@@ -146,6 +146,10 @@ public:
         Xbyak::CodeGenerator::call(addr);
         RecordNativeBranch(addr);
     }
+    template<class Ret, class... Params>
+    void call(Ret (*func)(Params...)) {
+        call(reinterpret_cast<const void*>(func));
+    }
     void mov(const Xbyak::Operand& op, uint64_t imm) {
         if (native_recording && op.isREG()) {
             CheckNativeImmediate(imm);
