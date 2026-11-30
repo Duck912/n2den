@@ -754,6 +754,11 @@ struct Values {
     SwitchableSetting<bool> rebuild_stale_pipeline_cache{
         linkage, true, "rebuild_stale_pipeline_cache", Category::RendererAdvanced};
 
+    // nvn-hle: precompile the game's shader package before the first frame (currently Kirby Air
+    // Riders only). Takes several minutes on the first boot, recommended for smooth gameplay.
+    SwitchableSetting<bool> nvn_precompile_pipelines{
+        linkage, true, "nvn_precompile_pipelines", Category::RendererAdvanced};
+
     SwitchableSetting<bool> use_vulkan_driver_pipeline_cache{
         linkage, true, "use_vulkan_driver_pipeline_cache", Category::RendererAdvanced,
         Specialization::Default};

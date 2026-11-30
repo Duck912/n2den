@@ -286,6 +286,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, use_disk_shader_cache, tr("Use persistent pipeline cache"),
            tr("Allows saving shaders to storage for faster loading on following game "
               "boots.\nDisabling it is only intended for debugging."));
+    INSERT(Settings, nvn_precompile_pipelines, tr("Precompile pipelines on first boot"),
+           tr("Compiles the game's shader package before the first frame (currently Kirby Air "
+              "Riders only).\nThe first boot takes several minutes, but is recommended for smooth "
+              "gameplay without shader stutter.\nDisable to skip precompiling and compile shaders "
+              "during gameplay instead."));
     INSERT(
         Settings, use_asynchronous_gpu_emulation, tr("Use asynchronous GPU emulation"),
         tr("Uses an extra CPU thread for rendering.\nThis option should always remain enabled."));

@@ -406,6 +406,9 @@ struct PipelineCacheOptions {
     u64 title_id{};
     /// Translate and compile cached entries on worker threads at construction.
     bool preload{true};
+    /// Settings nvn_precompile_pipelines: allow first-boot package precompile for supported titles
+    /// (currently Kirby Air Riders). Off skips the package precompile (env vars still override).
+    bool precompile_package{true};
     /// Use VK_EXT_vertex_input_dynamic_state when the device has it. False forces the static
     /// path (tests, diagnostics).
     bool allow_dynamic_vertex_input{true};

@@ -194,6 +194,7 @@ void DrawResources::OpenCache(u64 title_id) {
              options.sync_diet ? "one barrier (nvn_sync_diet)"
                                : "barrier plus the render passes' two external dependencies");
     options.driver_cache_file = Settings::values.use_vulkan_driver_pipeline_cache.GetValue();
+    options.precompile_package = Settings::values.nvn_precompile_pipelines.GetValue();
     if (!Settings::values.use_disk_shader_cache.GetValue()) {
         // As on the emulated GPU (no LoadDiskResources, no cache file): nothing is read from or
         // written to the profile's shader directory; every pipeline is translated and compiled

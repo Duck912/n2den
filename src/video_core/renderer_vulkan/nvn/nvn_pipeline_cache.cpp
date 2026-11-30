@@ -573,9 +573,11 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
             options.directory / Disk::PrecompileLogNameForKey(disk_header.translation_key);
         // Kirby Air Riders: every compute program of its package is built before the first frame
         // by default (EDEN_NX2_NVN_PREPARE=all + EDEN_NX2_NVN_PRECOMPILE=1); without it, first play
-        // stalls on thousands of compute compiles. Either switch still overrides this.
+        // stalls on thousands of compute compiles. Users can disable this via Settings
+        // (nvn_precompile_pipelines); either env switch still overrides both.
         constexpr u64 KirbyAirRiders = 0x040077201BE50000ULL;
-        const bool full_prepare_title = options.title_id == KirbyAirRiders;
+        const bool full_prepare_title =
+            options.title_id == KirbyAirRiders && options.precompile_package;
         if (full_prepare_title) {
             prepare_mode = PrepareMode::All;
         }

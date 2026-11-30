@@ -193,6 +193,15 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
         ui->stage->setText(stage_translations[stage]);
     }
     ui->value->setText(estimate);
+    if (stage == VideoCore::LoadCallbackStage::PrepareShaders ||
+        stage == VideoCore::LoadCallbackStage::BuildPipelines) {
+        ui->hint->setText(
+            tr("First-time pipeline compilation takes several minutes and is recommended for "
+               "smooth gameplay.\nYou can skip this in Graphics -> Advanced settings."));
+        ui->hint->show();
+    } else {
+        ui->hint->hide();
+    }
     ui->progress_bar->setValue(static_cast<int>(value));
     previous_time = now;
 }
