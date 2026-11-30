@@ -88,6 +88,58 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
             bytes += fmt::format("{:02x} ", reinterpret_cast<const u8*>(rip_)[i]);
         }
     }
+    // Who points at the faulting address: emitted blocks, the fast dispatch table, the return stack
+    // buffer, registers and the top of the stack (a call's return address names the caller).
+    const u64 code_end = std::bit_cast<u64>(code.getCurr());
+    const auto where = [&](u64 p) -> std::string {
+        if (p >= base && p < base + code.GetTotalCodeSize()) {
+            return fmt::format("code+{:#x}{}", p - base, p >= code_end ? " (past the emitted end)" : "");
+        }
+        return "";
+    };
+    std::string owners;
+    for (const auto& [descriptor, block] : block_descriptors) {
+        const u64 entry = std::bit_cast<u64>(block.entrypoint);
+        if (rip_ >= entry && rip_ < entry + block.size) {
+            owners += fmt::format(" inside block {:016x} (code+{:#x}, {} bytes);", descriptor.Value(), entry - base,
+                                  block.size);
+        }
+    }
+    size_t dispatch_hits = 0;
+    for (const auto& entry : fast_dispatch_table) {
+        const u64 p = std::bit_cast<u64>(entry.code_ptr);
+        if (p == rip_ || (p != 0 && p >= code_end && p < base + code.GetTotalCodeSize())) {
+            if (++dispatch_hits <= 4) {
+                owners += fmt::format(" fast dispatch {:016x} -> {};", entry.location_descriptor, where(p));
+            }
+        }
+    }
+    std::string regs;
+    if (std::array<u64, 16> r{}; FaultContextRegisters(r)) {
+        const u64 jit = r[14];  // r15 = ABI_JIT_PTR
+        const auto& jsi = code.GetJitStateInfo();
+        for (size_t i = 0; i < 8; ++i) {
+            const u64 p = *reinterpret_cast<const u64*>(jit + jsi.offsetof_rsb_codeptrs + i * 8);
+            if (p == rip_ || (p >= code_end && p < base + code.GetTotalCodeSize())) {
+                owners += fmt::format(" rsb[{}] -> {};", i, where(p));
+            }
+        }
+        static constexpr const char* names[] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8",
+                                                "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+        for (size_t i = 0; i < 15; ++i) {
+            const std::string w = where(r[i]);
+            regs += fmt::format(" {}={:x}{}", names[i], r[i], w.empty() ? "" : "(" + w + ")");
+        }
+        regs += fmt::format("; rsp={:x}, stack:", r[15]);
+        for (size_t i = 0; i < 8; ++i) {
+            const u64 v = reinterpret_cast<const u64*>(r[15])[i];
+            const std::string w = where(v);
+            regs += fmt::format(" {:x}{}", v, w.empty() ? "" : "(" + w + ")");
+        }
+    }
+    LOG_CRITICAL(Debug, "dynarmic: fault context: emitted end code+{:#x};{} {} fast dispatch entries past the end; "
+                 "registers:{}", code_end - base, owners.empty() ? " no block, dispatch or rsb entry names it;" : owners,
+                 dispatch_hits, regs);
     fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n"
         "Segfault wasn't at a fastmem patch location!\n", rip_);
     UNREACHABLE_MSG("dynarmic: fault in JIT code at rip {:016x} (code buffer {:016x}, offset {:#x}{}), not a fastmem "

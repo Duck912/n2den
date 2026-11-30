@@ -267,4 +267,10 @@ private:
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);
 };
 
+/// The CONTEXT of the fault the exception handler is answering on this thread (Windows), else null.
+/// Set around the fastmem callback, so a fault outside a fastmem site can report registers and stack.
+const void*& FaultContextSlot();
+/// rax, rbx, rcx, rdx, rsi, rdi, rbp, r8-r15, rsp of that fault; false without one.
+bool FaultContextRegisters(std::array<u64, 16>& out);
+
 }  // namespace Dynarmic::Backend::X64

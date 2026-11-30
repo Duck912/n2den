@@ -193,7 +193,9 @@ struct ExceptionHandler::Impl final {
         code.mov(code.ABI_PARAM1, std::bit_cast<u64>(&cb));
         code.mov(code.ABI_PARAM2, code.ABI_PARAM3);
         code.CallLambda([](const std::function<FakeCall(u64)>& cb_, PCONTEXT ctx) {
+            FaultContextSlot() = ctx;  // for the report of a fault outside a fastmem site
             FakeCall fc = cb_(ctx->Rip);
+            FaultContextSlot() = nullptr;
             ctx->Rsp -= sizeof(u64);
             *std::bit_cast<u64*>(ctx->Rsp) = fc.ret_rip;
             ctx->Rip = fc.call_rip;

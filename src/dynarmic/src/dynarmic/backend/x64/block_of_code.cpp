@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <shared_mutex>
 #include <vector>
@@ -144,7 +145,86 @@ bool IsUnderRosetta() {
 }
 #endif
 
+#ifdef _WIN32
+std::pair<u64, u64> ModuleRangeForAllocator();
+
+/// EDEN_TEST_JIT_BELOW_EXE=1 (test switch): each code buffer is placed 2.25-8 GiB below the executable
+/// instead of on the C runtime heap, the layout Wine/Proton gives (Legion Go S: buffer 0xa0001000, exe
+/// 0x140000000), so faults seen only there can be reproduced on Windows.
+struct BelowExeAllocator final : Xbyak::Allocator {
+    uint8_t* alloc(size_t size) override {
+        size = (size + 0xFFFF) & ~size_t{0xFFFF};
+        if (low) {
+            // =2: below 4 GiB, top down from 0xE0000000, as Wine placed them (0xa0001000 on the Legion Go S).
+            for (u64 top = 0xE000'0000; top >= size + 0x1000'0000; top -= 0x200'0000) {
+                const u64 address = (top - size) & ~u64{0xFFFF};
+                if (void* p = VirtualAlloc(reinterpret_cast<void*>(address), size, MEM_RESERVE | MEM_COMMIT,
+                                           PAGE_READWRITE)) {
+                    fmt::print(stderr, "dynarmic: code buffer {} MiB at {:016x} (EDEN_TEST_JIT_BELOW_EXE=2)\n",
+                               size >> 20, address);
+                    return static_cast<uint8_t*>(p);
+                }
+            }
+        }
+        const u64 exe = ModuleRangeForAllocator().first;
+        for (u64 distance = 0x9000'0000; exe != 0 && distance <= 0x2'0000'0000 && distance + size < exe;
+             distance += 0x400'0000) {
+            const u64 address = (exe - distance - size) & ~u64{0xFFFF};
+            if (void* p = VirtualAlloc(reinterpret_cast<void*>(address), size, MEM_RESERVE | MEM_COMMIT,
+                                       PAGE_READWRITE)) {
+                fmt::print(stderr, "dynarmic: code buffer {} MiB at {:016x}, {:#x} below the executable at {:016x} "
+                           "(EDEN_TEST_JIT_BELOW_EXE)\n", size >> 20, address, exe - address, exe);
+                return static_cast<uint8_t*>(p);
+            }
+        }
+        return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    void free(uint8_t* p) override {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+    bool low = false;
+};
+
+Xbyak::Allocator* CodeAllocator() {
+    static const char mode = [] {
+        const char* value = std::getenv("EDEN_TEST_JIT_BELOW_EXE");
+        return value != nullptr ? value[0] : '0';
+    }();
+    static BelowExeAllocator allocator = [] {
+        BelowExeAllocator a;
+        a.low = mode == '2';
+        return a;
+    }();
+    return mode == '1' || mode == '2' ? &allocator : nullptr;
+}
+#else
+Xbyak::Allocator* CodeAllocator() {
+    return nullptr;
+}
+#endif
+
+thread_local const void* t_fault_context = nullptr;
+
 }  // anonymous namespace
+
+const void*& FaultContextSlot() {
+    return t_fault_context;
+}
+
+bool FaultContextRegisters(std::array<u64, 16>& out) {
+#ifdef _WIN32
+    const auto* ctx = static_cast<const CONTEXT*>(t_fault_context);
+    if (ctx == nullptr) {
+        return false;
+    }
+    out = {ctx->Rax, ctx->Rbx, ctx->Rcx, ctx->Rdx, ctx->Rsi, ctx->Rdi, ctx->Rbp, ctx->R8,
+           ctx->R9,  ctx->R10, ctx->R11, ctx->R12, ctx->R13, ctx->R14, ctx->R15, ctx->Rsp};
+    return true;
+#else
+    (void)out;
+    return false;
+#endif
+}
 
 BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
     : Xbyak::CodeGenerator(total_code_size
@@ -153,7 +233,7 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
 #else
         , nullptr //Allow RWE
 #endif
-        , nullptr)
+        , CodeAllocator())
     , constant_pool(*this, CONSTANT_POOL_SIZE)
     , jsi(jsi)
     , cb(std::move(cb))
@@ -475,6 +555,14 @@ std::pair<u64, u64> NativeModuleRange() {
     }();
     return range;
 }
+
+#ifdef _WIN32
+namespace {
+std::pair<u64, u64> ModuleRangeForAllocator() {
+    return NativeModuleRange();
+}
+}  // namespace
+#endif
 
 u64 NativeModuleIdentity() {
 #ifdef _WIN32
