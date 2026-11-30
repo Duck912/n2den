@@ -179,7 +179,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "scene to the picture. Needs NVIDIA's Streamline and DLSS files: the status and "
               "download button show under this list. Without them FSR 1 or a plain copy is "
               "used.\n"
-              "AMD FSR 1: any graphics card.\n"
+              "AMD FSR 1: spatial upscaling, no NVIDIA files needed.\n"
+              "AMD FSR 3.1: temporal upscaling for the Vulkan backend, no NVIDIA files needed.\n"
               "Plain copy: no anti-aliasing at all, the picture is only stretched to size.\n"
               "Takes effect the next time a game starts."));
     INSERT(Settings, display_resolution, tr("Display resolution:"),
@@ -190,10 +191,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Fast Fusion); for others, such as Xenoblade Chronicles 2 and Ocarina of Time, it "
               "does nothing. Switch 1 games always see 1080p.\n"
               "Takes effect the next time a game starts."));
-    INSERT(Settings, nvn_dlss_quality, tr("DLSS quality:"),
-           tr("The size the game draws its 3D scene at before NVIDIA DLSS enlarges it, as a share "
-              "of the picture's size (only used when the GPU backend is NVN-HLE and the upscaler "
-              "is NVIDIA DLSS / DLAA).\n"
+    INSERT(Settings, nvn_dlss_quality, tr("Scene quality:"),
+           tr("The size the game draws its 3D scene at before the upscaler enlarges it, as a share "
+              "of the picture's size (only used with NVN-HLE and NVIDIA DLSS / DLAA or AMD "
+              "FSR 3.1).\n"
               "Native (DLAA): full size, DLSS only smooths edges (Fast Fusion, which otherwise "
               "asks for Performance in races); in Ocarina of Time the game's own size.\n"
               "With the upscaler at Console native the game keeps its own choice, as on a Switch "
@@ -540,6 +541,7 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(NvnUpscaler, Dlss, tr("NVIDIA DLSS / DLAA (GeForce RTX)")),
              PAIR(NvnUpscaler, Fsr1, tr("AMD FSR 1")),
              PAIR(NvnUpscaler, Copy, tr("Plain copy (no anti-aliasing)")),
+             PAIR(NvnUpscaler, Fsr3, tr("AMD FSR 3.1")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::DisplayResolution>::Index(),
                           {

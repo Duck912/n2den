@@ -45,7 +45,7 @@ ConfigurePerGameUpscaling::ConfigurePerGameUpscaling(
     add(&Settings::values.nvn_upscaler);
     if (Game::DlssQualityApplies(title_id)) {
         add(&Settings::values.nvn_dlss_quality);
-        layout->addWidget(Note(tr("DLSS quality is used with the upscaler at NVIDIA DLSS / DLAA."),
+        layout->addWidget(Note(tr("Scene quality applies with NVIDIA DLSS / DLAA or AMD FSR 3.1."),
                                this));
     }
     if (Game::DisplayResolutionApplies(title_id)) {
