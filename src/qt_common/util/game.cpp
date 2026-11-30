@@ -261,12 +261,37 @@ void RemoveTransferableShaderCache(u64 program_id, GameListRemoveTarget target) 
     const auto shader_cache_folder_path = shader_cache_dir / fmt::format("{:016x}", program_id);
     const auto target_file = shader_cache_folder_path / target_file_name;
 
-    if (!Common::FS::Exists(target_file)) {
+    std::vector<std::filesystem::path> files_to_remove;
+    if (Common::FS::Exists(target_file)) {
+        files_to_remove.push_back(target_file);
+    }
+    if (target == GameListRemoveTarget::VkShaderCache &&
+        Common::FS::IsDir(shader_cache_folder_path)) {
+        std::error_code ec;
+        for (const auto& entry :
+             std::filesystem::directory_iterator(shader_cache_folder_path, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.starts_with("nvn_")) {
+                files_to_remove.push_back(entry.path());
+            }
+        }
+    }
+
+    if (files_to_remove.empty()) {
         QtCommon::Frontend::Warning(tr("Error Removing Transferable Shader Cache"),
                                     tr("A shader cache for this title does not exist."));
         return;
     }
-    if (Common::FS::RemoveFile(target_file)) {
+    bool all_ok = true;
+    for (const auto& path : files_to_remove) {
+        if (!Common::FS::RemoveFile(path)) {
+            all_ok = false;
+        }
+    }
+    if (all_ok) {
         QtCommon::Frontend::Information(tr("Successfully Removed"),
                                         tr("Successfully removed the transferable shader cache."));
     } else {

@@ -197,7 +197,7 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
         stage == VideoCore::LoadCallbackStage::BuildPipelines) {
         ui->hint->setText(
             tr("First-time pipeline compilation takes several minutes and is recommended for "
-               "smooth gameplay.\nYou can skip this in Graphics -> Advanced settings."));
+               "smooth gameplay.\nYou can skip this in Settings -> Advanced."));
         ui->hint->show();
     } else {
         ui->hint->hide();

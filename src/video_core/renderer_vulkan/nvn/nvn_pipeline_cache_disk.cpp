@@ -652,6 +652,110 @@ std::pair<u64, u64> ProcessCommitMiB() {
     return {0, 0};
 }
 
+struct SavedBootProbe {
+    u64 hash{};
+    double first_ms{-1.0};
+    std::vector<u8> control;
+    std::vector<u8> code;
+};
+
+constexpr u32 BOOT_PROBE_MAGIC = 0x3150504Eu; // "NPP1"
+constexpr size_t MAX_BOOT_PROBES = 2;
+constexpr u32 MAX_BOOT_PROBE_BLOB = 4u << 20;
+
+std::filesystem::path BootProbePath(const std::filesystem::path& precompile_log_path) {
+    auto p = precompile_log_path;
+    p += ".probe";
+    return p;
+}
+
+void SaveBootProbes(const std::filesystem::path& path, const std::vector<SavedBootProbe>& probes) {
+    if (path.empty() || probes.empty()) {
+        return;
+    }
+    auto tmp = path;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    const u32 magic = BOOT_PROBE_MAGIC;
+    const u32 count = static_cast<u32>(std::min(probes.size(), MAX_BOOT_PROBES));
+    out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (u32 i = 0; i < count; ++i) {
+        const auto& p = probes[i];
+        const u32 ctrl_sz = static_cast<u32>(p.control.size());
+        const u32 code_sz = static_cast<u32>(p.code.size());
+        out.write(reinterpret_cast<const char*>(&p.hash), sizeof(p.hash));
+        out.write(reinterpret_cast<const char*>(&p.first_ms), sizeof(p.first_ms));
+        out.write(reinterpret_cast<const char*>(&ctrl_sz), sizeof(ctrl_sz));
+        out.write(reinterpret_cast<const char*>(&code_sz), sizeof(code_sz));
+        if (ctrl_sz != 0) {
+            out.write(reinterpret_cast<const char*>(p.control.data()), ctrl_sz);
+        }
+        if (code_sz != 0) {
+            out.write(reinterpret_cast<const char*>(p.code.data()), code_sz);
+        }
+    }
+    out.flush();
+    const bool ok = static_cast<bool>(out);
+    out.close();
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, path, ec);
+        }
+    }
+    if (!ok || ec) {
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
+bool LoadBootProbes(const std::filesystem::path& path, std::vector<SavedBootProbe>& out) {
+    out.clear();
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    u32 magic = 0;
+    u32 count = 0;
+    if (!in.read(reinterpret_cast<char*>(&magic), sizeof(magic)) ||
+        !in.read(reinterpret_cast<char*>(&count), sizeof(count)) || magic != BOOT_PROBE_MAGIC ||
+        count == 0 || count > MAX_BOOT_PROBES) {
+        return false;
+    }
+    out.reserve(count);
+    for (u32 i = 0; i < count; ++i) {
+        SavedBootProbe p;
+        u32 ctrl_sz = 0;
+        u32 code_sz = 0;
+        if (!in.read(reinterpret_cast<char*>(&p.hash), sizeof(p.hash)) ||
+            !in.read(reinterpret_cast<char*>(&p.first_ms), sizeof(p.first_ms)) ||
+            !in.read(reinterpret_cast<char*>(&ctrl_sz), sizeof(ctrl_sz)) ||
+            !in.read(reinterpret_cast<char*>(&code_sz), sizeof(code_sz)) ||
+            ctrl_sz > MAX_BOOT_PROBE_BLOB || code_sz > MAX_BOOT_PROBE_BLOB || code_sz == 0) {
+            out.clear();
+            return false;
+        }
+        p.control.resize(ctrl_sz);
+        p.code.resize(code_sz);
+        if ((ctrl_sz != 0 && !in.read(reinterpret_cast<char*>(p.control.data()), ctrl_sz)) ||
+            !in.read(reinterpret_cast<char*>(p.code.data()), code_sz)) {
+            out.clear();
+            return false;
+        }
+        out.push_back(std::move(p));
+    }
+    return !out.empty();
+}
+
 } // namespace
 
 void PipelineCache::Impl::PrepareSideFiles() {
@@ -1118,6 +1222,82 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
                         precompile_log_path.string());
         }
     }
+    const auto build = [this](u64 hash, const OwnedProgram& program) {
+        ComputeKey key;
+        key.try_switch_hash = TrySwitchesHash();
+        key.hash = hash;
+        ComputeRequest request;
+        request.program = StageProgram{hash, &program.control, &program.code};
+        std::shared_ptr<ComputePipeline> built;
+        t_last_create_ms = -1.0;
+        try {
+            built = CompileCompute(request, key, false, true);
+        } catch (...) {
+            ++stat_failures;
+        }
+        // On a precompile thread CompileCompute neither publishes the pipeline nor parks its
+        // stage: it goes here, and the driver's cache keeps what a dispatch then rebuilds cheaply.
+        return built ? t_last_create_ms : -1.0;
+    };
+
+    // On a subsequent boot where an earlier run finished precompiling, probe up to 2 saved
+    // largest compute programs to detect if the GPU driver evicted its cache. Warm hits take
+    // milliseconds; if all probes compile cold, reset the precompile log and re-precompile.
+    if (from_package && log.complete && !precompile_log_path.empty() && !stopped()) {
+        std::vector<SavedBootProbe> boot_probes;
+        if (LoadBootProbes(BootProbePath(precompile_log_path), boot_probes)) {
+            const bool prev_precompile = t_precompile_thread;
+            t_precompile_thread = true;
+            size_t measured = 0;
+            size_t cold = 0;
+            double now_sum = 0.0;
+            double first_sum = 0.0;
+            for (const SavedBootProbe& bp : boot_probes) {
+                if (stopped()) {
+                    break;
+                }
+                OwnedProgram prog;
+                prog.control = bp.control;
+                prog.code = bp.code;
+                const double ms = build(bp.hash, prog);
+                if (ms >= 0.0) {
+                    ++measured;
+                    now_sum += ms;
+                    if (bp.first_ms > 0.0) {
+                        first_sum += bp.first_ms;
+                    }
+                    if (ms >= 100.0 && (bp.first_ms <= 0.0 || ms >= bp.first_ms * 0.25)) {
+                        ++cold;
+                    }
+                }
+            }
+            t_precompile_thread = prev_precompile;
+            if (measured > 0 && cold == measured) {
+                LOG_INFO(Render_Vulkan,
+                         "[nvn] precompile boot probe: driver cache appears cold ({:.0f} ms vs "
+                         "{:.0f} ms first built across {} probes); re-precompiling package",
+                         now_sum, first_sum, measured);
+                log.complete = false;
+                log.done.clear();
+                log_appender = Disk::Appender{};
+                std::error_code ec;
+                std::filesystem::remove(precompile_log_path, ec);
+                const u64 executable = ExecutableHash();
+                const Disk::SideFileResult reset_result{Disk::LoadStatus::Missing, {}};
+                log_writable =
+                    Disk::PrepareSideFile(precompile_log_path,
+                                          Disk::EncodePrecompileHeader(fingerprint, executable),
+                                          reset_result) &&
+                    log_appender.Open(precompile_log_path);
+            } else if (measured > 0) {
+                LOG_INFO(Render_Vulkan,
+                         "[nvn] precompile boot probe: driver cache warm ({:.1f} ms across {} "
+                         "probes; first built {:.0f} ms)",
+                         now_sum, measured, first_sum);
+            }
+        }
+    }
+
     const std::unordered_set<u64> done_before(log.done.begin(), log.done.end());
 
     struct Item {
@@ -1243,24 +1423,6 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
                                          : precompile_log_path.filename().string(),
              package_note);
 
-    const auto build = [this](u64 hash, const OwnedProgram& program) {
-        ComputeKey key;
-        key.try_switch_hash = TrySwitchesHash();
-        key.hash = hash;
-        ComputeRequest request;
-        request.program = StageProgram{hash, &program.control, &program.code};
-        std::shared_ptr<ComputePipeline> built;
-        t_last_create_ms = -1.0;
-        try {
-            built = CompileCompute(request, key, false, true);
-        } catch (...) {
-            ++stat_failures;
-        }
-        // On a precompile thread CompileCompute neither publishes the pipeline nor parks its
-        // stage: it goes here, and the driver's cache keeps what a dispatch then rebuilds cheaply.
-        return built ? t_last_create_ms : -1.0;
-    };
-
     // The first programs (the largest) are built once more at the end: see the probe below.
     struct Probe {
         u64 hash{};
@@ -1381,6 +1543,20 @@ void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
                      "[nvn] precompile probe: {} of the {} largest programs measured: driver create "
                      "{:.0f} ms in all when first built, {:.0f} ms built again (longest {:.1f} ms)",
                      measured, probes.size(), first_sum, again_sum, again_max);
+            if (!precompile_log_path.empty() && !stopped()) {
+                std::vector<SavedBootProbe> to_save;
+                for (const Probe& probe : probes) {
+                    if (probe.first_ms >= 0.0 && probe.program != nullptr &&
+                        !probe.program->code.empty()) {
+                        to_save.push_back({probe.hash, probe.first_ms, probe.program->control,
+                                           probe.program->code});
+                        if (to_save.size() >= MAX_BOOT_PROBES) {
+                            break;
+                        }
+                    }
+                }
+                SaveBootProbes(BootProbePath(precompile_log_path), to_save);
+            }
         }
         if (own_report && preload_reporting.exchange(false)) {
             options.load_progress->Report(VideoCore::LoadCallbackStage::Complete, 0, 0);
