@@ -540,6 +540,10 @@ public:
     /// Blocks until the disk loader has rebuilt every cached pipeline (returns at once when there
     /// is no disk cache or nothing to rebuild). Logs progress once a second while it waits.
     void WaitPreload();
+    /// The emulation is stopping (any thread, before the destructor): ends WaitPreload and makes
+    /// the preload and precompile jobs still queued return at once. The cache builds nothing
+    /// after this.
+    void RequestStop();
     /// The cache fast-links graphics pipelines from VK_EXT_graphics_pipeline_library parts.
     [[nodiscard]] bool UsesGraphicsPipelineLibrary() const noexcept;
     /// The render passes have no external dependencies (PipelineCacheOptions::sync_diet).

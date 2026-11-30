@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -401,6 +402,10 @@ struct DrawResources {
     std::unique_ptr<PipelineCache> cache_instance;
     [[nodiscard]] PipelineCache& Cache();
     void OpenCache(u64 title_id);
+    /// The emulation is stopping (any thread): the cache's preload wait and queued builds end
+    /// (PipelineCache::RequestStop), also for a cache that is opened after this.
+    void RequestStop();
+    std::atomic<bool> stop_requested{false};
     /// Thread-safe (the stats thread calls it): rows of the cache if it exists.
     void CollectCacheRows(std::vector<PipelineCache::Row>& rows);
     std::mutex cache_mutex;

@@ -634,6 +634,11 @@ Context::Impl::~Impl() {
         stopping = true;
     }
     work_cv.notify_all();
+    // The replay thread may be waiting for the pipeline cache's preload (minutes on a first
+    // start that precompiles): end that wait.
+    if (draw_resources) {
+        draw_resources->RequestStop();
+    }
     if (replay_thread.joinable()) {
         replay_thread.join();
     }
@@ -2172,6 +2177,12 @@ void Context::Impl::DeliverScreenshot(InFlight& flight) {
 
 void Context::SetScreenshotRequests(VideoCore::RendererSettings& settings) {
     impl->screenshot_requests.store(&settings, std::memory_order_release);
+}
+
+void Context::RequestStop() {
+    if (impl->draw_resources) {
+        impl->draw_resources->RequestStop();
+    }
 }
 
 void Context::NoteTextureHolders(VC::TextureHolderReport&& report) {

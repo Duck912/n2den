@@ -133,7 +133,27 @@ Each fix has a switch to turn it off for A/B tests.
 The in-game DLSS (`nvnDlss*`) path also logs each distinct `nvnDlssNetworkBuilderGetOptimalSettings` question
 and answer (method, output size, optimal/max/min render size). Games usually ask once per mode change.
 
-## 7. Practical notes
+## 7. First-boot shader prepare (opt-in)
+
+Compute pipelines block the game until the driver has built them, so a cold first play stutters at every new
+compute program. Both switches together build the title's package compute programs before the first frame:
+
+| Variable | Effect |
+| --- | --- |
+| `EDEN_NX2_NVN_PREPARE=all` with `EDEN_NX2_NVN_PRECOMPILE=1` | Reads every compute stage of the title's package (Kirby Air Riders: the `PARC` catalogue and the `PMAP` entries of its `PDAT` pack) and builds each one on a worker pool before the first frame, largest first. The pipelines are dropped at once; the GPU driver's own cache keeps them. Nothing from the package is written to `nvn_shader_store.bin`. Off by default. |
+| `EDEN_NX2_NVN_CACHE_DIR=<dir>` | Puts the title's NVN cache in `<dir>` (for cold-cache measurements without touching the profile's cache). |
+
+- Progress is kept in `nvn_precompiled.k<key>.bin` next to the store: closing the window during the precompile
+  exits in about 2 s and the next start resumes; once the log is complete, later starts skip the package read.
+  The key covers the package content and the translation sources, so a game update or a build that changes
+  translation starts the precompile again. Delete the file to force a redo.
+- The driver's cache is per executable name: a renamed or moved executable builds everything again.
+- `[nvn] precompile:` log lines give the counts, the package read time, the process commit and a closing probe
+  (the ten largest programs built again; a few milliseconds each means the driver kept them).
+- Programs that read textures are built again with the dispatch's exact inputs at first use; judge the result by
+  the per-program `first dispatch` times in play.
+
+## 8. Practical notes
 
 - The log is buffered. A run that is killed (rather than closed) can lose its last lines: set `flush_line=true`
   in the config's `[Miscellaneous]` section while debugging, and back to `false` afterwards.

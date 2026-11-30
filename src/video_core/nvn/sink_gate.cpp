@@ -13,6 +13,7 @@ void SinkGate::Detach() {
     if (target == nullptr) {
         return;
     }
+    target->RequestStop();
     // Both calls wait for a callback that is running on a sink thread: none of them runs after
     // this, and the callbacks (which point into the Recorder) can be destroyed.
     target->SetCompletionCallback({});

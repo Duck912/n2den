@@ -755,6 +755,16 @@ void PipelineCache::Impl::WaitPreload() {
              ms, preload_total.load());
 }
 
+void PipelineCache::Impl::RequestStop() {
+    stopping = true;
+    if (loader.joinable()) {
+        loader.request_stop();
+    }
+    // Under the mutex, so a waiter that has just tested `stopping` is not missed.
+    std::scoped_lock lock{loader_mutex};
+    loader_cv.notify_all();
+}
+
 void PipelineCache::Impl::Flush() {
     {
         std::unique_lock lock{loader_mutex};
@@ -2655,6 +2665,10 @@ void PipelineCache::NoteProgram(const std::array<StageProgram, STAGE_COUNT>& sta
 
 void PipelineCache::WaitPreload() {
     impl->WaitPreload();
+}
+
+void PipelineCache::RequestStop() {
+    impl->RequestStop();
 }
 
 bool PipelineCache::UsesGraphicsPipelineLibrary() const noexcept {

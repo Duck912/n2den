@@ -162,6 +162,14 @@ void DrawResources::CollectCacheRows(std::vector<PipelineCache::Row>& rows) {
     }
 }
 
+void DrawResources::RequestStop() {
+    stop_requested = true;
+    std::scoped_lock lock{cache_mutex};
+    if (cache_instance) {
+        cache_instance->RequestStop();
+    }
+}
+
 void DrawResources::OpenCache(u64 title_id) {
     if (cache_instance) {
         return;
@@ -213,6 +221,9 @@ void DrawResources::OpenCache(u64 title_id) {
     {
         std::scoped_lock lock{cache_mutex};
         cache_instance = std::move(cache);
+    }
+    if (stop_requested.load()) {
+        opened->RequestStop(); // asked before the cache was published
     }
     // The replay runs this when the guest names its title, before its first frame: every cached
     // pipeline is rebuilt before any draw or dispatch can need it, so a cold driver cache costs

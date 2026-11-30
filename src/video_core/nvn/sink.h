@@ -361,6 +361,11 @@ public:
         return {};
     }
 
+    /// The emulation is stopping (any thread; the sink is destroyed later): work that only
+    /// prepares for frames to come (a pipeline preload the replay waits for) ends now instead of
+    /// holding up the shutdown.
+    virtual void RequestStop() {}
+
     /// The recorder's view of who keeps textures alive (diagnostics: the storage census and the
     /// memory line split the textures' storages by it). Ordered with Submit.
     virtual void NoteTextureHolders(TextureHolderReport&& report) {

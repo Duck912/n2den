@@ -371,6 +371,7 @@ public:
     [[nodiscard]] std::string DescribeState() const override;
     [[nodiscard]] std::string DescribeMemory() const override;
     void NoteTextureHolders(VideoCommon::Nvn::TextureHolderReport&& report) override;
+    void RequestStop() override;
 
     /// Implementation detail, defined in nvn_impl.h.
     struct Impl;

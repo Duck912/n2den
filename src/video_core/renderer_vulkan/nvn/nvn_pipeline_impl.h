@@ -372,6 +372,7 @@ struct PipelineCache::Impl {
     VkRenderPass GetRenderPass(const RenderPassKey& key);
     void Flush();
     void WaitPreload();
+    void RequestStop();
     PipelineCacheStats Stats() const;
     void CollectRows(std::vector<Row>& out) const;
 
