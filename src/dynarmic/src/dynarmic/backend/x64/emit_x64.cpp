@@ -90,7 +90,10 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(code, nullptr, args[1], args[2], args[3]);
     auto target = args[0].GetImmediateU64();
-    if (IsWithin2G(uintptr_t(code.getCurr()), target)) {
+    if (code.IsRecordingNative()) {
+        code.MovHostPointer(rax, reinterpret_cast<const void*>(target));
+        code.call(rax);
+    } else if (IsWithin2G(uintptr_t(code.getCurr()), target)) {
         auto const f = std::bit_cast<void(*)(void)>(target);
         code.call(f);
     } else {

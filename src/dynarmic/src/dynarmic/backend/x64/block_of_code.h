@@ -95,6 +95,14 @@ public:
             call(ABI_RETURN);
             return;
         }
+        if (code_begin == nullptr) {
+            // Keep prelude routine offsets and PreludeSize() identical regardless of whether
+            // this core's code buffer lands within or beyond 2 GiB of the executable, so
+            // native_fingerprint and CodeRel32 prelude offsets match across cores and boots.
+            EmitMovImm64(ABI_RETURN, reinterpret_cast<u64>(fn));
+            call(ABI_RETURN);
+            return;
+        }
         ::Common::X64::CallFarFunction(*this, fn);
     }
 
