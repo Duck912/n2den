@@ -31,6 +31,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "video_core/renderer_vulkan/nvn/nvn_barrier_track.h"
@@ -839,6 +840,37 @@ private:
     /// only the pool images that need something (contents and views on a resolve, a layout
     /// change since); render targets of the draw are left as they are. False: no draw.
     bool PlanTexturePool(const PipelineBase& pipeline, DrawPlan& plan, bool graphics);
+    /// Host pre-marks of a compute dispatch with pool lookups (EDEN_NX2_NVN_POOL_PREMARK, on by
+    /// default): the uniform buffers the program reads are searched for texture handles, and the
+    /// pool elements they name that the program's lookups can take (image type) are requested
+    /// before the dispatch is recorded (TexturePoolSet::RequestViews), with the samplers the
+    /// handles and the bound sampler slots name. Without it the first dispatches of a program
+    /// read the null view (a depth image holding 1.0: red only) for every element no shader had
+    /// marked yet, which a dispatch that runs once keeps for good (Kirby Air Riders bakes the
+    /// light probes of every object once at race start: red-only shadowed ground).
+    /// Not covered (those lookups still wait for their feedback mark): handles read from storage
+    /// buffers or global memory, graphics draws, dispatches recorded ahead.
+    void PremarkTexturePool(const PipelineBase& pipeline, TexturePoolSet& pool);
+    /// What the last search of a uniform slot found (the search is repeated only when the
+    /// buffer, its bytes, the id snapshot or the lookup types changed).
+    struct PoolPremarkMemo {
+        u64 address{};
+        u64 size{};
+        u64 hash{};
+        u64 submission_seq{~u64{0}};
+        u32 type_mask{};
+        u32 texture_base{~u32{0}};
+        u32 sampler_base{~u32{0}};
+        std::vector<u32> views;
+        std::vector<u32> samplers;
+    };
+    std::array<PoolPremarkMemo, 32> pool_premark_memo{};
+    std::vector<u8> pool_premark_bytes;
+    std::vector<u32> pool_premark_views;
+    std::vector<u32> pool_premark_samplers;
+    /// EDEN_NX2_NVN_POOL_TRACE: texture serials a resolve has described already.
+    std::unordered_set<u64> pool_trace_described;
+
     void ResolveTexturePool(TexturePoolSet& pool);
     /// This context's pool set, created on its first pool draw; null when it cannot be (logged
     /// once). Per context: marks, resolve state and sets of a queue are its own.

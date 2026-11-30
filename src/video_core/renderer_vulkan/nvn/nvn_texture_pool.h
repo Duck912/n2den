@@ -55,6 +55,28 @@
 
 namespace Vulkan::Nvn {
 
+/// EDEN_NX2_NVN_POOL_PREMARK=0 turns the host pre-marks off (TexturePoolSet::RequestViews): pool
+/// elements are then resolved only after a shader marked them in the feedback buffer, one or
+/// more frames after its first lookup.
+[[nodiscard]] inline bool PoolPremarkEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_POOL_PREMARK");
+        return !(value != nullptr && value[0] == '0');
+    }();
+    return enabled;
+}
+
+/// EDEN_NX2_NVN_POOL_TRACE=1 (diagnostic): logs every compute dispatch with pool lookups (what
+/// is requested when it is recorded), the host pre-marks and the marks that come back from the
+/// GPU for elements nothing had requested (lookups that read the null view).
+[[nodiscard]] inline bool PoolTraceEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_POOL_TRACE");
+        return value != nullptr && value[0] != '0';
+    }();
+    return enabled;
+}
+
 /// The replay's texture pool set (owned by DrawResources; replay thread only).
 ///
 /// Per pool draw: BeginDraw returns the generation of the desired contents. When it moved since
@@ -93,6 +115,7 @@ public:
         sampler_touched.assign(POOL_SAMPLER_CAPACITY, 0);
         sampler_resolved.assign(POOL_SAMPLER_CAPACITY, 0);
         seen_words.assign(Shader::TEXTURE_POOL_FEEDBACK_WORDS, 0);
+        host_marks.assign(IMAGE_WORDS, 0);
         sampler_infos.assign(POOL_SAMPLER_CAPACITY, NullSampler());
         static const bool aging = [] {
             const char* const value = std::getenv("EDEN_POOL_MARK_AGING");
@@ -161,9 +184,19 @@ public:
         }
         if (seq != scanned_seq) {
             scanned_seq = seq;
+            const u64 views_before = stats.gpu_marked_views;
+            const u64 samplers_before = stats.gpu_marked_samplers;
             if (ScanFeedback()) {
                 ++generation;
                 ++timed_generation;
+                if (PoolTraceEnabled()) [[unlikely]] {
+                    LOG_INFO(Render_Vulkan,
+                             "[nvn] pool trace: present {} flight {}: GPU feedback marked {} views "
+                             "and {} samplers nothing had requested (their lookups read the null "
+                             "view / fallback sampler); {} views requested now",
+                             frame, seq, stats.gpu_marked_views - views_before,
+                             stats.gpu_marked_samplers - samplers_before, requested_views.size());
+                }
             }
             if (AgeMarks(frame)) {
                 ++generation;
@@ -183,6 +216,68 @@ public:
     /// POOL_VIEW_TYPES positions some pool pipeline reads.
     [[nodiscard]] u32 UsedSlots() const noexcept {
         return desired_slots;
+    }
+
+    /// Host pre-marks (DrawContext::PremarkTexturePool): elements the replay knows a shader can
+    /// look up before the shader ran, because a uniform buffer the shader reads names them.
+    /// They are requested as a feedback mark would be, without the wait for the GPU, so the
+    /// first lookup already finds the view: a shader that runs once (a bake at load) never gets
+    /// to see its own marks resolved and would keep what it read from the null view. A pre-mark
+    /// ages like a mark (AgeMarks): the caller repeats it for every dispatch. To be called
+    /// before BeginDraw of the draw; true when the resolve generation moved.
+    bool RequestViews(std::span<const u32> indices) {
+        bool added = false;
+        for (const u32 index : indices) {
+            if (index >= POOL_VIEW_CAPACITY - 1) {
+                continue; // the last element stays null (ScanFeedback)
+            }
+            const u32 bit = 1u << (index % 32);
+            host_marks[index / 32] |= bit;
+            if ((seen_words[index / 32] & bit) != 0) {
+                continue; // requested already (or dropped as dead until the next window)
+            }
+            seen_words[index / 32] |= bit;
+            requested_views.push_back(index);
+            ++stats.premarked_views;
+            added = true;
+        }
+        if (added) {
+            ++generation;
+            ++timed_generation; // command-driven (record-ahead)
+        }
+        return added;
+    }
+
+    /// As RequestViews, for sampler pool elements (sampler marks do not age).
+    bool RequestSamplers(std::span<const u32> indices) {
+        bool added = false;
+        for (const u32 index : indices) {
+            if (index >= POOL_SAMPLER_CAPACITY) {
+                continue;
+            }
+            const u32 word = Shader::TEXTURE_POOL_FEEDBACK_SAMPLER_BASE / 32 + index / 32;
+            const u32 bit = 1u << (index % 32);
+            if ((seen_words[word] & bit) != 0) {
+                continue;
+            }
+            seen_words[word] |= bit;
+            requested_samplers.push_back(index);
+            ++stats.premarked_samplers;
+            added = true;
+        }
+        if (added) {
+            ++generation;
+            ++timed_generation; // command-driven (record-ahead)
+        }
+        return added;
+    }
+
+    /// Diagnostics: elements requested by host pre-marks / by GPU feedback so far.
+    [[nodiscard]] u64 PremarkedViews() const noexcept {
+        return stats.premarked_views;
+    }
+    [[nodiscard]] u64 GpuMarkedViews() const noexcept {
+        return stats.gpu_marked_views;
     }
 
     /// DrawResources::NoteViewsReleased: the views of texture `serial` were released.
@@ -709,6 +804,7 @@ private:
                     }
                     out.push_back(index);
                     added = true;
+                    ++(images ? stats.gpu_marked_views : stats.gpu_marked_samplers);
                     if (stats.logged_marks < 32) {
                         ++stats.logged_marks;
                         LOG_INFO(Render_Vulkan, "[nvn] texture pool: {} {} marked (guest id {})",
@@ -742,8 +838,10 @@ private:
         std::vector<u32>& snapshot{mark_history[history_next]};
         snapshot.resize(IMAGE_WORDS);
         for (u32 w = 0; w < IMAGE_WORDS; ++w) {
-            snapshot[w] = words[w];
+            // Host pre-marks count as marks of the window (RequestViews).
+            snapshot[w] = words[w] | host_marks[w];
             words[w] = 0;
+            host_marks[w] = 0;
         }
         if (!feedback.IsHostCoherent()) {
             feedback.Flush();
@@ -1063,6 +1161,7 @@ private:
     std::vector<u32> requested_views;    ///< Texture pool elements shaders marked
     std::vector<u32> requested_samplers; ///< Sampler pool elements shaders marked
     std::vector<u32> seen_words;         ///< Feedback bits already taken into the lists
+    std::vector<u32> host_marks;         ///< Host pre-marks of this aging window (RequestViews)
     std::vector<u32> dead_views;         ///< Dropped as dead since the last window (RetryDead)
     std::vector<u64> released;           ///< NoteReleased since the last draw
     bool released_overflow{false};
@@ -1092,6 +1191,10 @@ private:
         u64 dropped_aged{};
         u64 dropped_dead{};
         u64 base_changes{};
+        u64 premarked_views{};    ///< requested by RequestViews (no feedback mark yet)
+        u64 premarked_samplers{}; ///< requested by RequestSamplers
+        u64 gpu_marked_views{};   ///< requested by a feedback mark (ScanFeedback)
+        u64 gpu_marked_samplers{};
         u64 plan_ns{};
         u32 views_live{};
         u32 samplers_live{};

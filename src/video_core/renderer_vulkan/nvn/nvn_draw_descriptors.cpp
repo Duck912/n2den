@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 
+#include "common/cityhash.h"
 #include "common/logging.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "video_core/buffer_cache/raw_coverage.h"
@@ -2021,9 +2022,25 @@ bool DrawContext::PlanTexturePool(const PipelineBase& pipe, DrawPlan& plan, bool
         return false;
     }
     const u64 seq = host->HostFlight().seq;
+    if (!graphics && PoolPremarkEnabled()) {
+        PremarkTexturePool(pipe, *pool);
+    }
     const u64 generation =
         pool->BeginDraw(pipe.descriptors.texture_pool_types, impl.presents_recorded,
                         texture_pool_base, sampler_pool_base, seq);
+    if (!graphics && PoolTraceEnabled()) [[unlikely]] {
+        u64 hash = 0;
+        if (const auto it = resources.program_hashes.find(stages[STAGE_COMPUTE].program_serial);
+            it != resources.program_hashes.end()) {
+            hash = it->second[STAGE_COMPUTE];
+        }
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] pool trace: dispatch f{} prog={:016x} flight {}: {} views requested ({} "
+                 "by pre-marks, {} by GPU marks so far), premark {}",
+                 impl.presents_recorded + 1, hash, seq, pool->RequestedViews().size(),
+                 pool->PremarkedViews(), pool->GpuMarkedViews(),
+                 PoolPremarkEnabled() ? "on" : "off");
+    }
     // Every submission has its own id snapshot (SubmissionItem addresses are reused: compare
     // the seq, which is unique).
     const u64 submission_seq = submission != nullptr ? submission->seq : ~u64{0};
@@ -2057,6 +2074,230 @@ bool DrawContext::PlanTexturePool(const PipelineBase& pipe, DrawPlan& plan, bool
     }
     pool->AddPlanTime(std::chrono::steady_clock::now() - started);
     return true;
+}
+
+namespace {
+
+/// Whether a pool lookup of one of the image types in `type_mask` (DescriptorLayout::
+/// texture_pool_types) can take a texture of NVN target `target`: the type the texture was made
+/// as, and the cases ViewKeyOf serves besides (a 2D texture looked up as a 2D array and the
+/// reverse, a cube lookup of six array layers, an array lookup of the slices of a 3D texture).
+/// Kirby Air Riders makes the textures of its one-probe volumes as plain 2D textures (8x8x1,
+/// 16x16x1, 1x1x1) and looks them up as 2D arrays like the others: half the textures its bake
+/// samples. What bounds the cost is POOL_PREMARK_MAX_VIEWS, not the type.
+bool PoolLookupTakes(u32 type_mask, s32 target) {
+    using Type = Shader::TextureType;
+    const auto bit = [](Type type) { return 1u << static_cast<u32>(type); };
+    u32 types = 0;
+    switch (static_cast<TexTarget>(target)) {
+    case TexTarget::Dim1D:
+        types = bit(Type::Color1D);
+        break;
+    case TexTarget::Dim1DArray:
+        types = bit(Type::ColorArray1D);
+        break;
+    case TexTarget::Dim2D:
+    case TexTarget::Rectangle:
+        types = bit(Type::Color2D) | bit(Type::Color2DRect) | bit(Type::ColorArray2D);
+        break;
+    case TexTarget::Dim2DArray:
+        types = bit(Type::ColorArray2D) | bit(Type::Color2D) | bit(Type::Color2DRect) |
+                bit(Type::ColorCube) | bit(Type::ColorArrayCube);
+        break;
+    case TexTarget::Dim3D:
+        types = bit(Type::Color3D) | bit(Type::ColorArray2D);
+        break;
+    case TexTarget::Cubemap:
+    case TexTarget::CubemapArray:
+        types = bit(Type::ColorCube) | bit(Type::ColorArrayCube);
+        break;
+    default:
+        break;
+    }
+    return (types & type_mask) != 0;
+}
+
+/// A uniform buffer that names more pool textures than this is not pre-marked (it is logged once):
+/// requesting them uploads and resolves each one.
+constexpr size_t POOL_PREMARK_MAX_VIEWS = 1024;
+/// A uniform buffer that names fewer pool textures than this is not taken for a handle table: its
+/// words are per-draw constants that name a texture by accident (Kirby Air Riders' per-object block
+/// of the bake holds a width and a count, e.g. 960 and 1, both ids of live 2D textures; taking
+/// them requested about a hundred textures nothing samples and a resolve for each new one).
+constexpr size_t POOL_PREMARK_MIN_VIEWS = 4;
+
+} // Anonymous namespace
+
+void DrawContext::PremarkTexturePool(const PipelineBase& pipe, TexturePoolSet& pool) {
+    if (VC::PreRec::Detail::ra_ahead) [[unlikely]] {
+        return; // recorded ahead of the guest's writes: the buffers may not be final
+    }
+    const VC::DescriptorLayout& layout = pipe.descriptors;
+    const u32 type_mask = layout.texture_pool_types;
+    VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
+    if (type_mask == 0 || memory == nullptr) {
+        return;
+    }
+    const StageBindings& bound = stages[STAGE_COMPUTE];
+    const u64 submission_seq = submission != nullptr ? submission->seq : ~u64{0};
+    pool_premark_views.clear();
+    pool_premark_samplers.clear();
+    for (const VC::DescriptorBinding& binding : layout.bindings) {
+        if (binding.kind != VC::DescriptorKind::UniformBuffer ||
+            binding.role != VC::DescriptorRole::UniformBuffer ||
+            binding.stage != VC::ShaderStage::Compute) {
+            continue;
+        }
+        for (u32 i = 0; i < binding.count; ++i) {
+            const u32 slot = binding.slot + i;
+            if (slot >= bound.uniform.size() || slot >= pool_premark_memo.size()) {
+                continue;
+            }
+            const BufferBinding& uniform = bound.uniform[slot];
+            // A uniform buffer is at most 64 KiB (NVN); whole words only.
+            const u64 size = (std::min<u64>)(uniform.size, 0x10000) & ~u64{3};
+            if (uniform.address == 0 || size == 0) {
+                continue;
+            }
+            // The bytes as the dispatch reads them: guest memory (or the uniform snapshot of the
+            // submission) with this submission's inline updates on top, as FreezeOracle reads.
+            pool_premark_bytes.resize(size);
+            VC::PreRec::NoteRead(VC::PreRec::Cls::OracleUniform, uniform.address, size);
+            if (!ReadSnapshotBytes(uniform.address, pool_premark_bytes.data(), size) &&
+                !memory->Read(uniform.address, pool_premark_bytes.data(), size)) {
+                continue;
+            }
+            for (const InlineUpdate& update : inline_updates) {
+                const u64 lo = (std::max)(update.address, uniform.address);
+                const u64 hi = (std::min)(update.address + update.size, uniform.address + size);
+                if (lo < hi) {
+                    std::memcpy(pool_premark_bytes.data() + (lo - uniform.address),
+                                update.data + (lo - update.address), hi - lo);
+                }
+            }
+            const u64 hash = Common::CityHash64(
+                reinterpret_cast<const char*>(pool_premark_bytes.data()), size);
+            PoolPremarkMemo& memo = pool_premark_memo[slot];
+            if (memo.address != uniform.address || memo.size != size || memo.hash != hash ||
+                memo.submission_seq != submission_seq || memo.type_mask != type_mask ||
+                memo.texture_base != texture_pool_base || memo.sampler_base != sampler_pool_base) {
+                memo.address = uniform.address;
+                memo.size = size;
+                memo.hash = hash;
+                memo.submission_seq = submission_seq;
+                memo.type_mask = type_mask;
+                memo.texture_base = texture_pool_base;
+                memo.sampler_base = sampler_pool_base;
+                memo.views.clear();
+                memo.samplers.clear();
+                u32 trace_words = 0;
+                u32 trace_no_sampler = 0;
+                u32 trace_no_texture = 0;
+                std::array<u32, 12> trace_wrong_type{};
+                // Every word that is a handle of a live texture the lookups can take (uniform
+                // words hold pool-relative ids, as the shader indexes the pool with them). In a
+                // handle table any other word (a count, a float) that happens to name such a
+                // texture is requested too: harmless, the texture is resolved without being
+                // sampled.
+                for (u64 offset = 0; offset < size; offset += sizeof(u32)) {
+                    u32 word;
+                    std::memcpy(&word, pool_premark_bytes.data() + offset, sizeof(word));
+                    const u32 index = VC::TextureIdOf(word);
+                    if (index == 0 || index >= POOL_VIEW_CAPACITY - 1) {
+                        continue;
+                    }
+                    ++trace_words;
+                    const u32 sampler = VC::SamplerIdOf(word);
+                    if (sampler != 0 && SamplerSerialOfId(sampler_pool_base + sampler) == 0) {
+                        ++trace_no_sampler;
+                        continue; // the upper bits name no sampler: not a handle
+                    }
+                    const std::shared_ptr<Texture>& texture =
+                        TextureOfId(texture_pool_base + index);
+                    if (!texture) {
+                        ++trace_no_texture;
+                        continue;
+                    }
+                    if (!PoolLookupTakes(type_mask, texture->desc.target)) {
+                        ++trace_wrong_type[(std::min<u32>)(static_cast<u32>(texture->desc.target),
+                                                          11u)];
+                        continue;
+                    }
+                    memo.views.push_back(index);
+                    if (sampler != 0) {
+                        memo.samplers.push_back(sampler);
+                    }
+                }
+                std::ranges::sort(memo.views);
+                memo.views.erase(std::unique(memo.views.begin(), memo.views.end()),
+                                 memo.views.end());
+                std::ranges::sort(memo.samplers);
+                memo.samplers.erase(std::unique(memo.samplers.begin(), memo.samplers.end()),
+                                    memo.samplers.end());
+                if (PoolTraceEnabled()) [[unlikely]] {
+                    std::string wrong;
+                    for (u32 target = 0; target < trace_wrong_type.size(); ++target) {
+                        if (trace_wrong_type[target] != 0) {
+                            wrong += fmt::format(" t{}:{}", target, trace_wrong_type[target]);
+                        }
+                    }
+                    LOG_INFO(Render_Vulkan,
+                             "[nvn] pool trace: scan f{} slot {} {:#x}/{:#x} types {:#x}: {} id "
+                             "words, {} taken{}; rejected: sampler {} no texture {} other target "
+                             "[{}]",
+                             impl.presents_recorded + 1, slot, uniform.address, size, type_mask,
+                             trace_words, memo.views.size(),
+                             memo.views.size() < POOL_PREMARK_MIN_VIEWS && !memo.views.empty()
+                                 ? " (ignored: not a handle table)"
+                                 : "",
+                             trace_no_sampler, trace_no_texture, wrong);
+                }
+                if (memo.views.size() < POOL_PREMARK_MIN_VIEWS) {
+                    memo.views.clear();
+                    memo.samplers.clear();
+                }
+                if (memo.views.size() > POOL_PREMARK_MAX_VIEWS) {
+                    static std::atomic<u32> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        LOG_WARNING(Render_Vulkan,
+                                    "[nvn] texture pool: uniform slot {} ({:#x} bytes) names {} "
+                                    "pool textures, more than {}: not pre-marked (its lookups "
+                                    "wait for their feedback marks)",
+                                    slot, size, memo.views.size(), POOL_PREMARK_MAX_VIEWS);
+                    }
+                    memo.views.clear();
+                    memo.samplers.clear();
+                }
+            }
+            pool_premark_views.insert(pool_premark_views.end(), memo.views.begin(),
+                                      memo.views.end());
+            pool_premark_samplers.insert(pool_premark_samplers.end(), memo.samplers.begin(),
+                                         memo.samplers.end());
+        }
+    }
+    // The sampler half of a looked-up handle can come from a bound slot instead (the shader ORs
+    // the words): the samplers the compute stage has bound (global ids, rebased by the recorder).
+    const auto bound_sampler = [&](u64 handle) {
+        const u32 id = VC::SamplerIdOf(static_cast<u32>(handle));
+        if (id != 0 && id >= sampler_pool_base) {
+            pool_premark_samplers.push_back(id - sampler_pool_base);
+        }
+    };
+    for (const u64 handle : bound.combined) {
+        bound_sampler(handle);
+    }
+    for (const u64 handle : bound.separate_sampler) {
+        bound_sampler(handle);
+    }
+    const bool views_added = pool.RequestViews(pool_premark_views);
+    const bool samplers_added = pool.RequestSamplers(pool_premark_samplers);
+    if ((views_added || samplers_added) && PoolTraceEnabled()) [[unlikely]] {
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] pool trace: pre-mark f{}: {} views and {} samplers named by the uniform "
+                 "buffers / bound slots, new: views {} samplers {}",
+                 impl.presents_recorded + 1, pool_premark_views.size(),
+                 pool_premark_samplers.size(), views_added, samplers_added);
+    }
 }
 
 void DrawContext::ResolveTexturePool(TexturePoolSet& pool) {
@@ -2101,6 +2342,17 @@ void DrawContext::ResolveTexturePool(TexturePoolSet& pool) {
             continue;
         }
         pool.NoteResolvedTexture(texture->serial);
+        if (PoolTraceEnabled() && pool_trace_described.insert(texture->serial).second)
+            [[unlikely]] {
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] pool trace: resolve f{} element {}: {}x{}x{} fmt {:#x} target {} "
+                     "levels {} origin {} usage {:#x} image {} layout {} view_of {:x} serial {:x}",
+                     impl.presents_recorded + 1, index, texture->desc.width,
+                     texture->desc.height, texture->desc.depth, texture->desc.format,
+                     texture->desc.target, texture->desc.levels, static_cast<int>(s.origin),
+                     static_cast<u32>(s.usage), s.image ? "yes" : "no",
+                     static_cast<int>(s.current_layout), texture->desc.view_of, texture->serial);
+        }
         if (s.origin == StorageOrigin::None) [[unlikely]] {
             static std::atomic<u32> logged_empty{0};
             if (logged_empty.fetch_add(1, std::memory_order_relaxed) < 64) {
