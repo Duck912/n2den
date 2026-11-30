@@ -598,6 +598,10 @@ target_sources(video_core PRIVATE
     nvn/nvn_functions.inc
     nvn/nvn_signatures.inc
     nvn/nvn_types.h
+    nvn/package_host_fs.cpp
+    nvn/package_host_fs.h
+    nvn/package_shaders.cpp
+    nvn/package_shaders.h
     nvn/prerec_probe.cpp
     nvn/prerec_probe.h
     nvn/queue_sync.cpp

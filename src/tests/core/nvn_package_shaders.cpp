@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <fstream>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -14,6 +19,7 @@
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/hle/nvn/package_shaders.h"
+#include "video_core/nvn/package_host_fs.h"
 
 namespace {
 
@@ -149,6 +155,72 @@ std::vector<Seen> Scan(const FileSys::VirtualDir& root, Core::NvnHle::PackageSha
     return seen;
 }
 
+std::vector<Seen> Scan(const VideoCommon::Nvn::PackageFileList& files) {
+    std::vector<Seen> seen;
+    (void)VideoCommon::Nvn::ScanPackageShaders(
+        files, [&](u32 stage, std::span<const u8> control, std::span<const u8> code) {
+            seen.push_back({stage, {control.begin(), control.end()}, {code.begin(), code.end()}});
+            return true;
+        });
+    return seen;
+}
+
+bool operator==(const Seen& a, const Seen& b) {
+    return a.stage == b.stage && a.control == b.control && a.code == b.code;
+}
+
+/// A package written to a fresh folder under the temp directory, whose name has non-ASCII
+/// characters (given as UTF-8, as an embedder passes it); removed again by the destructor.
+struct HostPackage {
+    explicit HostPackage(const Package& package) {
+        std::random_device random;
+        const std::string name = "nvn-package-\xc3\xbc\xe6\x97\xa5-" + std::to_string(random());
+        root = std::filesystem::temp_directory_path() / VideoCommon::Nvn::PathFromUtf8(name);
+        std::filesystem::create_directories(root / "Asset");
+        Write(root / "Asset" / "assets.cat", package.catalogue);
+        Write(root / "Asset" / "assets_a000.dat", package.pack);
+    }
+    ~HostPackage() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    static void Write(const std::filesystem::path& path, const std::vector<u8>& bytes) {
+        std::ofstream out{path, std::ios::binary};
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    std::filesystem::path root;
+};
+
+/// Order-independent digest of the compute stages, as the renderer's stage hash takes them
+/// (first 0x6c control bytes with the unhashed words cleared, then the code).
+struct ComputeDigest {
+    u64 stages = 0;
+    u64 compute = 0;
+    u64 compute_bytes = 0;
+    u64 digest = 0;
+    std::set<u64> unique;
+
+    bool operator()(u32 stage, std::span<const u8> control, std::span<const u8> code) {
+        ++stages;
+        if (stage == 5) {
+            ++compute;
+            compute_bytes += code.size();
+            std::vector<u8> head(control.begin(), control.begin() + 0x6c);
+            std::memset(head.data() + 0x30, 0, 4);
+            std::memset(head.data() + 0x48, 0, 8);
+            const u64 seed =
+                Common::CityHash64(reinterpret_cast<const char*>(head.data()), head.size());
+            const u64 hash = Common::CityHash64WithSeed(
+                reinterpret_cast<const char*>(code.data()), code.size(), seed);
+            if (unique.insert(hash).second) {
+                digest += hash;
+            }
+        }
+        return true;
+    }
+};
+
 std::vector<Chunk> SampleChunks() {
     std::vector<u8> graphics = Content("PMAP");
     AppendStage(graphics, 0, Code(1, 300));
@@ -239,8 +311,37 @@ TEST_CASE("Package fingerprint without a catalogue follows file names and sizes"
     REQUIRE(first != Core::NvnHle::PackageFingerprint(root(100, "shaders2.bnsh")));
 }
 
+TEST_CASE("Host folder package: same stages and fingerprint as through the RomFS", "[nvn-package]") {
+    const Package package = MakePackage(SampleChunks());
+    const HostPackage host{package};
+    const VideoCommon::Nvn::PackageFileList files = VideoCommon::Nvn::ListHostPackageFiles(host.root);
+    REQUIRE(files.size() == 2);
+    REQUIRE(files[0].path == "Asset/assets.cat");
+    REQUIRE(files[1].path == "Asset/assets_a000.dat");
+    REQUIRE(files[1].file->Size() == package.pack.size());
+    const std::vector<Seen> through_host = Scan(files);
+    REQUIRE(through_host.size() == 3);
+    REQUIRE(through_host == Scan(MakeRoot(package)));
+    REQUIRE(VideoCommon::Nvn::PackageFingerprint(files) ==
+            Core::NvnHle::PackageFingerprint(MakeRoot(package)));
+    SECTION("reads stop at the end of the file") {
+        const auto& pack = *files[1].file;
+        std::vector<u8> buffer(16);
+        REQUIRE(pack.ReadAt(pack.Size() - 4, buffer) == 4);
+        REQUIRE(std::equal(buffer.begin(), buffer.begin() + 4, package.pack.end() - 4));
+        REQUIRE(pack.ReadAt(pack.Size(), buffer) == 0);
+        REQUIRE(pack.ReadAt(u64{1} << 40, buffer) == 0);
+    }
+    SECTION("a missing folder has no files") {
+        REQUIRE(VideoCommon::Nvn::ListHostPackageFiles(host.root / "missing").empty());
+        REQUIRE(VideoCommon::Nvn::PackageFingerprint(
+                    VideoCommon::Nvn::ListHostPackageFiles(host.root / "missing")) == 0);
+    }
+}
+
 // A real title's extracted RomFS (EDEN_TEST_PACKAGE_ROMFS=<folder>): counts and a digest to
-// compare with another reader of the same files. Not run without the variable.
+// compare with another reader of the same files, through the emulator's RomFS and through the
+// host folder adapter (which must agree). Not run without the variable.
 TEST_CASE("Package shader scan of an extracted RomFS", "[nvn-package-real][.]") {
     const char* path = std::getenv("EDEN_TEST_PACKAGE_ROMFS");
     if (path == nullptr || *path == '\0') {
@@ -249,34 +350,25 @@ TEST_CASE("Package shader scan of an extracted RomFS", "[nvn-package-real][.]") 
     FileSys::RealVfsFilesystem filesystem;
     const FileSys::VirtualDir root = filesystem.OpenDirectory(path, FileSys::OpenMode::Read);
     REQUIRE(root != nullptr);
-    u64 stages = 0;
-    u64 compute = 0;
-    u64 compute_bytes = 0;
-    u64 digest = 0;
-    std::set<u64> unique;
-    const auto scan = Core::NvnHle::ScanPackageShaders(
-        root, [&](u32 stage, std::span<const u8> control, std::span<const u8> code) {
-            ++stages;
-            if (stage == 5) {
-                ++compute;
-                compute_bytes += code.size();
-                // Order-independent digest of (first 0x6c control bytes with the unhashed
-                // words cleared, code), as the renderer's stage hash takes them.
-                std::vector<u8> head(control.begin(), control.begin() + 0x6c);
-                std::memset(head.data() + 0x30, 0, 4);
-                std::memset(head.data() + 0x48, 0, 8);
-                const u64 seed =
-                    Common::CityHash64(reinterpret_cast<const char*>(head.data()), head.size());
-                const u64 hash = Common::CityHash64WithSeed(
-                    reinterpret_cast<const char*>(code.data()), code.size(), seed);
-                if (unique.insert(hash).second) {
-                    digest += hash;
-                }
-            }
-            return true;
-        });
-    WARN("stages " << stages << ", compute " << compute << " (" << unique.size() << " unique, "
-                   << compute_bytes << " code bytes), digest " << digest << ", fingerprint "
-                   << Core::NvnHle::PackageFingerprint(root) << "; " << scan.Summary());
-    REQUIRE(stages != 0);
+    ComputeDigest vfs;
+    const auto scan = Core::NvnHle::ScanPackageShaders(root, std::ref(vfs));
+    const u64 fingerprint = Core::NvnHle::PackageFingerprint(root);
+    WARN("stages " << vfs.stages << ", compute " << vfs.compute << " (" << vfs.unique.size()
+                   << " unique, " << vfs.compute_bytes << " code bytes), digest " << vfs.digest
+                   << ", fingerprint " << fingerprint << "; " << scan.Summary());
+    REQUIRE(vfs.stages != 0);
+
+    const VideoCommon::Nvn::PackageFileList files =
+        VideoCommon::Nvn::ListHostPackageFiles(VideoCommon::Nvn::PathFromUtf8(path));
+    ComputeDigest host;
+    const auto host_scan = VideoCommon::Nvn::ScanPackageShaders(files, std::ref(host));
+    const u64 host_fingerprint = VideoCommon::Nvn::PackageFingerprint(files);
+    WARN("host folder: stages " << host.stages << ", compute " << host.compute << ", digest "
+                                << host.digest << ", fingerprint " << host_fingerprint << "; "
+                                << host_scan.Summary());
+    REQUIRE(host.stages == vfs.stages);
+    REQUIRE(host.compute == vfs.compute);
+    REQUIRE(host.compute_bytes == vfs.compute_bytes);
+    REQUIRE(host.digest == vfs.digest);
+    REQUIRE(host_fingerprint == fingerprint);
 }
