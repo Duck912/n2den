@@ -161,6 +161,8 @@ struct GraphicsKeyEqual {
 
 /// True on the precompile's threads (EDEN_NX2_NVN_PRECOMPILE): their compute pipelines skip the app's VkPipelineCache.
 inline thread_local bool t_precompile_thread = false;
+/// Driver time (pipeline creation) of the last compile this thread finished, for the precompile's log.
+inline thread_local double t_last_create_ms = 0.0;
 
 struct ComputeKey {
     u64 hash{};
@@ -829,6 +831,12 @@ struct PipelineCache::Impl {
     /// the store (compute first) and keeps the others waiting for NoteProgram. Runs before
     /// `loader_queued` is set, so the keys are pending before any lookup can miss them.
     void LoadStateList(std::stop_token stop);
+    /// EDEN_NX2_NVN_PRECOMPILE=1 (loader thread, from LoadStateList, without list_mutex): hands
+    /// the driver every compute program of the shader store the list does not cover and, with
+    /// EDEN_NX2_NVN_PREPARE=all, every compute program of the title's package, before the first
+    /// frame. `listed`: the stage hashes of the list's entries (built from the list instead).
+    void PrecompileCompute(std::stop_token stop, const std::vector<Disk::StoredStage>* store,
+                           const std::unordered_set<u64>& listed);
     /// Opens the list and store files for appending (before the writer becomes Ready).
     void PrepareSideFiles();
     /// The prepare step (stage 3): stages the state list references but the store lacks are read
@@ -878,6 +886,7 @@ struct PipelineCache::Impl {
     enum class PrepareMode { Off, Listed, All };
     PrepareMode prepare_mode{PrepareMode::Listed};
     std::filesystem::path scan_path; ///< nvn_package_scan.bin: listed stages the package lacks
+    std::filesystem::path precompile_log_path; ///< nvn_precompiled.k<key>.bin (Disk::PrecompileLog)
     std::filesystem::path list_path;
     std::filesystem::path store_path;
     std::filesystem::path unused_path;

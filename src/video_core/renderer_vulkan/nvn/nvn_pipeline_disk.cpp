@@ -992,6 +992,8 @@ constexpr u32 HASH_SET_VERSION = 1;
 constexpr u32 UNUSED_SET_VERSION = 2;
 constexpr size_t STATE_LIST_HEADER_BYTES = 8 + 4 + 4 + 8 + 4;
 constexpr size_t SHADER_STORE_HEADER_BYTES = 8 + 4 + 4;
+constexpr std::array<char, 8> PRECOMPILE_LOG_MAGIC{'N', 'V', 'N', 'P', 'C', 'O', 'M', 'P'};
+constexpr size_t PRECOMPILE_LOG_HEADER_BYTES = 8 + 4 + 8 + 8 + 4;
 constexpr u32 MAX_STAGE_BYTES = 64u << 20;
 
 /// Whole file into memory; false when missing, empty or unreadable (`unreadable` tells which).
@@ -1331,6 +1333,99 @@ bool PrepareSideFile(const std::filesystem::path& path, std::span<const u8> head
         return !error;
     }
     return true;
+}
+
+std::string PrecompileLogNameForKey(std::string_view key) {
+    return fmt::format("nvn_precompiled.k{:0{}x}.bin", Common::CityHash64(key.data(), key.size()),
+                       KEY_TAG_DIGITS);
+}
+
+std::vector<u8> EncodePrecompileHeader(u64 package_fingerprint, u64 executable_hash) {
+    Writer w;
+    w.Raw(PRECOMPILE_LOG_MAGIC.data(), PRECOMPILE_LOG_MAGIC.size());
+    w.U32(PRECOMPILE_LOG_VERSION);
+    w.U64(package_fingerprint);
+    w.U64(executable_hash);
+    w.U32(Crc32(w.data));
+    return std::move(w.data);
+}
+
+std::vector<u8> EncodePrecompileDone(std::span<const u64> hashes) {
+    Writer w;
+    for (const u64 hash : hashes) {
+        w.U64(hash);
+    }
+    return Frame(RecordType::PrecompileDone, w.data);
+}
+
+std::vector<u8> EncodePrecompileComplete(u64 programs) {
+    Writer w;
+    w.U64(programs);
+    return Frame(RecordType::PrecompileComplete, w.data);
+}
+
+SideFileResult LoadPrecompileLog(const std::filesystem::path& path, u64 package_fingerprint,
+                                 u64 executable_hash, PrecompileLog& out) {
+    out = {};
+    SideFileResult result;
+    std::vector<u8> bytes;
+    bool unreadable = false;
+    if (!ReadWholeFile(path, bytes, unreadable)) {
+        if (unreadable) {
+            result.status = LoadStatus::Rejected;
+            result.reason = "unreadable";
+        }
+        return result;
+    }
+    result.input_bytes = bytes.size();
+    const std::span<const u8> all{bytes};
+    if (bytes.size() < PRECOMPILE_LOG_HEADER_BYTES) {
+        result.status = LoadStatus::Rejected;
+        result.reason = "damaged header";
+        return result;
+    }
+    Reader header{all.first(PRECOMPILE_LOG_HEADER_BYTES)};
+    std::array<char, 8> magic{};
+    header.Raw(magic.data(), magic.size());
+    const u32 version = header.U32();
+    const u64 fingerprint = header.U64();
+    const u64 executable = header.U64();
+    const u32 crc = header.U32();
+    if (magic != PRECOMPILE_LOG_MAGIC ||
+        Crc32(all.first(PRECOMPILE_LOG_HEADER_BYTES - 4)) != crc) {
+        result.status = LoadStatus::Rejected;
+        result.reason = "damaged header";
+        return result;
+    }
+    if (version != PRECOMPILE_LOG_VERSION || fingerprint != package_fingerprint ||
+        executable != executable_hash) {
+        result.status = LoadStatus::Rejected;
+        result.reason = version != PRECOMPILE_LOG_VERSION     ? "another version"
+                        : fingerprint != package_fingerprint ? "another package content"
+                                                             : "another executable";
+        return result;
+    }
+    result.status = LoadStatus::Loaded;
+    WalkFrames(all, PRECOMPILE_LOG_HEADER_BYTES, result, [&](u32 type, std::span<const u8> payload) {
+        Reader r{payload};
+        switch (static_cast<RecordType>(type)) {
+        case RecordType::PrecompileDone:
+            if (payload.size() % sizeof(u64) != 0) {
+                return false;
+            }
+            while (r.Remaining() != 0) {
+                out.done.push_back(r.U64());
+            }
+            return r.Ok();
+        case RecordType::PrecompileComplete:
+            (void)r.U64();
+            out.complete = r.Ok() && r.AtEnd();
+            return out.complete;
+        default:
+            return true;
+        }
+    });
+    return result;
 }
 
 std::vector<u8> EncodeHashSet(std::span<const u64> hashes) {

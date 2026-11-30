@@ -8,10 +8,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <condition_variable>
 #include <fstream>
+#include <mutex>
 
 #include <fmt/format.h>
 
+#include "common/cityhash.h"
 #include "common/frame_stats.h"
 #include "common/logging.h"
 #include "video_core/pipeline_readiness.h"
@@ -21,6 +24,11 @@
 #include "video_core/renderer_vulkan/nvn/nvn_debug.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace Vulkan::Nvn {
 
@@ -608,6 +616,52 @@ void PipelineCache::Impl::RunNextBuild() {
     }
 }
 
+namespace {
+
+/// EDEN_NX2_NVN_PRECOMPILE=1 (see PrecompileCompute).
+bool PrecompileEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("EDEN_NX2_NVN_PRECOMPILE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
+
+/// Hash of this process's executable path (the GPU driver keeps its shader cache per
+/// executable), or 0 when the path cannot be read.
+u64 ExecutableHash() {
+    std::string path;
+#ifdef _WIN32
+    std::wstring wide(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, wide.data(), static_cast<DWORD>(wide.size()));
+    for (DWORD i = 0; i < length; ++i) {
+        // Windows paths do not tell case apart.
+        const wchar_t c = wide[i] >= L'A' && wide[i] <= L'Z' ? wide[i] - L'A' + L'a' : wide[i];
+        path.push_back(static_cast<char>(c & 0xff));
+        path.push_back(static_cast<char>((c >> 8) & 0xff));
+    }
+#else
+    std::error_code error;
+    path = std::filesystem::read_symlink("/proc/self/exe", error).string();
+#endif
+    return path.empty() ? 0 : Common::CityHash64(path.data(), path.size());
+}
+
+/// Commit charge of the process now and at its highest so far, in MiB (0 where not available).
+std::pair<u64, u64> ProcessCommitMiB() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                             sizeof(counters))) {
+        return {counters.PrivateUsage >> 20, counters.PeakPagefileUsage >> 20};
+    }
+#endif
+    return {0, 0};
+}
+
+} // namespace
+
 void PipelineCache::Impl::PrepareSideFiles() {
     if (list_enabled) {
         auto list = std::make_unique<Disk::StateList>();
@@ -755,7 +809,9 @@ void PipelineCache::Impl::PreparePackageStages() {
                  needed.size());
         return;
     }
-    const bool all = prepare_mode == PrepareMode::All;
+    // With the precompile on, "all" hands the package's compute programs to the driver
+    // (PrecompileCompute) instead of copying every stage of the package into the store.
+    const bool all = prepare_mode == PrepareMode::All && !PrecompileEnabled();
     LOG_INFO(Render_Vulkan,
              "[nvn] prepare: {} of the {} stages the state list references are not in the shader "
              "store; reading them from the title's package{}",
@@ -851,7 +907,7 @@ void PipelineCache::Impl::PreparePackageStages() {
 void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
     std::unique_ptr<Disk::StateList> list = std::move(boot_list);
     std::unique_ptr<std::vector<Disk::StoredStage>> store = std::move(boot_store);
-    std::scoped_lock lock{list_mutex};
+    std::unique_lock lock{list_mutex};
     if (!list || stop.stop_requested()) {
         list_ready = true;
         return;
@@ -1000,91 +1056,6 @@ void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
             }
         }
     }
-    // EDEN_NX2_NVN_PRECOMPILE=1: every compute program of the shader store the list does not cover (programs a title created
-    // but never dispatched in an earlier session, i.e. mostly scenes not reached yet) is compiled here, before the first frame,
-    // and the pipeline discarded: the driver's own shader cache keeps the result, so the build at its first dispatch is a
-    // cache hit (milliseconds) instead of a 100-600 ms compile that stalls the frame (Kirby Air Riders: hundreds per scene).
-    // Discarding keeps the memory of lazy pipelines (~1 MiB of driver memory per kept pipeline). The first session with a
-    // given driver cache pays the compiles once, here; later boots take seconds.
-    static const bool precompile = [] {
-        const char* v = std::getenv("EDEN_NX2_NVN_PRECOMPILE");
-        return v != nullptr && v[0] == '1';
-    }();
-    if (precompile && can_build) {
-        std::vector<std::pair<u64, SharedProgram>> todo;
-        for (const auto& [hash, record] : store_index) {
-            if (listed_stage_hashes.contains(hash)) {
-                continue;
-            }
-            SharedProgram program = from_store(hash);
-            if (!program) {
-                continue;
-            }
-            std::string error;
-            const auto control = VC::ParseControl(program->control, error);
-            if (!control || !control->has_compute_counts) {
-                continue;
-            }
-            todo.emplace_back(hash, std::move(program));
-        }
-        const auto start = std::chrono::steady_clock::now();
-        auto left = std::make_shared<std::atomic<u64>>(todo.size());
-        auto done_mutex = std::make_shared<std::mutex>();
-        auto done_cv = std::make_shared<std::condition_variable>();
-        preload_total += todo.size();
-        // Shown on the loading screen (the embedder's splash): when no preload is reporting, this precompile reports itself.
-        const bool own_report = options.load_progress != nullptr && !preload_reporting.exchange(true);
-        // Its own pool, every hardware thread but two: nothing else runs before the first frame (the shared preload pool has
-        // half of them: ~11 programs/s, 7 minutes for Kirby's ~4700 on the first boot).
-        const size_t pool_threads = static_cast<size_t>(
-            (std::max<s64>)(1, static_cast<s64>(std::thread::hardware_concurrency()) - 2));   // two threads always left free (one on a 2-thread PC)
-        Common::ThreadWorker pool(pool_threads, "NvnPrecompile");
-        LOG_INFO(Render_Vulkan, "[nvn] precompile: {} compute programs of the shader store before the first frame on {} "
-                 "threads (EDEN_NX2_NVN_PRECOMPILE=1)", todo.size(), pool_threads);
-        for (auto& [hash, program] : todo) {
-            pool.QueueWork([this, hash = hash, program = program, left, done_mutex, done_cv] {
-                t_precompile_thread = true;
-                if (!stopping.load()) {
-                    ComputeKey key;
-                    key.try_switch_hash = TrySwitchesHash();
-                    key.hash = hash;
-                    ComputeRequest request;
-                    request.program = StageProgram{hash, &program->control, &program->code};
-                    std::shared_ptr<ComputePipeline> built;
-                    try {
-                        built = CompileCompute(request, key, false, true);
-                    } catch (...) {
-                        ++stat_failures;
-                    }
-                    if (built) {
-                        // Built as a creation-time pipeline, which parks its translated stage until a first dispatch
-                        // records it: this one is dropped now, so its parked entry goes too (it held the SPIR-V of
-                        // every precompiled program, and a later pipeline at the same address would take its record).
-                        std::scoped_lock lock{unrecorded_mutex};
-                        unrecorded_compute.erase(built.get());
-                        unrecorded_count.store(unrecorded_compute.size(), std::memory_order_release);
-                    }
-                    std::scoped_lock lock{pipeline_mutex};
-                    compute.erase(key); // the driver cache keeps it; a dispatch rebuilds it cheaply
-                }
-                NotePreloadStep();
-                if (left->fetch_sub(1) == 1) {
-                    std::scoped_lock lock{*done_mutex};
-                    done_cv->notify_all();
-                }
-            });
-        }
-        std::unique_lock done_lock{*done_mutex};
-        while (!done_cv->wait_for(done_lock, std::chrono::seconds(2),
-                                  [&] { return left->load() == 0 || stopping.load(); })) {
-            LOG_INFO(Render_Vulkan, "[nvn] precompile: {} / {} compute programs", todo.size() - left->load(), todo.size());
-        }
-        LOG_INFO(Render_Vulkan, "[nvn] precompile: {} compute programs in {} ms", todo.size(),
-                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
-        if (own_report && preload_reporting.exchange(false)) {
-            options.load_progress->Report(VideoCore::LoadCallbackStage::Complete, 0, 0);
-        }
-    }
     list_ready = true;
     LOG_INFO(Render_Vulkan,
              "[nvn] state list: {} graphics + {} compute entries ({} duplicates); {} queued at boot "
@@ -1093,6 +1064,347 @@ void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
              list_loaded_graphics.load(), list_loaded_compute.load(), duplicates, queued,
              store_index.size(), damaged, list_covered.load() - covered_before, waiting.size(),
              missing_stages.size(), can_build ? "" : " (no preload workers: nothing is built)");
+    if (!can_build || !PrecompileEnabled()) {
+        return;
+    }
+    // The precompile takes minutes on a first start: it runs without the list's lock (the list is
+    // ready: program creation and the workers' list builds go on), on what it needs of it.
+    const std::unordered_set<u64> listed = listed_stage_hashes;
+    decoded.clear();
+    lock.unlock();
+    PrecompileCompute(stop, store.get(), listed);
+}
+
+// EDEN_NX2_NVN_PRECOMPILE=1: every compute program of the shader store the list does not cover
+// (programs a title created but never dispatched in an earlier session, i.e. mostly scenes not
+// reached yet) is compiled before the first frame and the pipeline discarded: the driver's own
+// shader cache keeps the result, so the build at its first dispatch is a cache hit
+// (milliseconds) instead of a 100-600 ms compile that stalls the frame (Kirby Air Riders:
+// hundreds per scene). Discarding keeps the memory of lazy pipelines (~1 MiB of driver memory
+// per kept pipeline).
+//
+// With EDEN_NX2_NVN_PREPARE=all as well, the compute programs come from the title's own package
+// too, so a first start (empty store) hands the driver every compute program the game can create
+// before its first frame: minutes once, then nothing. The package's stages are not copied into
+// the shader store (the game's own program creation fills it); they are read, built largest
+// first (the costliest compiles: a start closed part way has done those) and dropped.
+//
+// What was built is remembered in the precompile log (Disk::PrecompileLog), so a later start
+// neither reads the package nor builds a program again, and a closed start goes on.
+void PipelineCache::Impl::PrecompileCompute(std::stop_token stop,
+                                            const std::vector<Disk::StoredStage>* store,
+                                            const std::unordered_set<u64>& listed) {
+    const auto start = std::chrono::steady_clock::now();
+    const bool from_package = prepare_mode == PrepareMode::All;
+    const auto stopped = [this, &stop] { return stopping.load() || stop.stop_requested(); };
+
+    u64 fingerprint = 0;
+    if (const VideoCommon::Nvn::PackageFingerprintSource fingerprint_source =
+            VideoCommon::Nvn::GetPackageFingerprintSource(options.title_id)) {
+        try {
+            fingerprint = fingerprint_source();
+        } catch (const std::exception&) {
+        }
+    }
+    Disk::PrecompileLog log;
+    Disk::Appender log_appender;
+    bool log_writable = false;
+    if (!precompile_log_path.empty()) {
+        const u64 executable = ExecutableHash();
+        const Disk::SideFileResult result =
+            Disk::LoadPrecompileLog(precompile_log_path, fingerprint, executable, log);
+        if (result.status == Disk::LoadStatus::Rejected) {
+            LOG_INFO(Render_Vulkan, "[nvn] precompile log {} started again ({})",
+                     precompile_log_path.filename().string(), result.reason);
+        }
+        log_writable = Disk::PrepareSideFile(precompile_log_path,
+                                             Disk::EncodePrecompileHeader(fingerprint, executable),
+                                             result) &&
+                       log_appender.Open(precompile_log_path);
+        if (!log_writable) {
+            LOG_WARNING(Render_Vulkan, "[nvn] precompile log {} cannot be written",
+                        precompile_log_path.string());
+        }
+    }
+    const std::unordered_set<u64> done_before(log.done.begin(), log.done.end());
+
+    struct Item {
+        u64 hash{};
+        SharedProgram program;
+    };
+    std::vector<Item> todo;
+    std::unordered_set<u64> taken;
+    const auto wanted = [&](u64 hash) {
+        return !listed.contains(hash) && !done_before.contains(hash) && taken.insert(hash).second;
+    };
+    const auto is_compute = [](const OwnedProgram& program) {
+        std::string error;
+        const auto control = VC::ParseControl(program.control, error);
+        return control && control->has_compute_counts;
+    };
+    if (store != nullptr) {
+        for (const Disk::StoredStage& stage : *store) {
+            if (stage.stage != STAGE_COMPUTE || !wanted(stage.hash)) {
+                continue;
+            }
+            auto program = std::make_shared<OwnedProgram>();
+            if (Disk::DecodeStoredStage(stage, program->control, program->code) &&
+                is_compute(*program)) {
+                todo.push_back({stage.hash, std::move(program)});
+            }
+        }
+    }
+    const size_t from_store = todo.size();
+
+    // The package: only when an earlier start has not finished all of it.
+    bool scan_complete = false;
+    u64 package_stages = 0;
+    u64 package_compute = 0;
+    std::string package_note;
+    if (!from_package) {
+        package_note = "package not read (EDEN_NX2_NVN_PREPARE=all reads it)";
+    } else if (log.complete) {
+        package_note = "package not read: an earlier start precompiled all of it";
+    } else if (const VideoCommon::Nvn::PackageStageSource source =
+                   VideoCommon::Nvn::GetPackageStageSource(options.title_id);
+               !source) {
+        package_note = "no package reader is installed";
+    } else if (!stopped()) {
+        const auto scan_start = std::chrono::steady_clock::now();
+        auto last_report = scan_start;
+        const auto report = [&](bool force) {
+            const auto now = std::chrono::steady_clock::now();
+            if (options.load_progress == nullptr ||
+                (!force && now - last_report < std::chrono::milliseconds{33})) {
+                return;
+            }
+            last_report = now;
+            // No total is known while reading: programs found so far.
+            options.load_progress->Report(VideoCore::LoadCallbackStage::PrepareShaders,
+                                          todo.size(), todo.size());
+        };
+        std::string summary;
+        try {
+            summary = source([&](u32 stage, std::span<const u8> control, std::span<const u8> code) {
+                if (stopped()) {
+                    return false;
+                }
+                ++package_stages;
+                if (stage != STAGE_COMPUTE) {
+                    return true; // graphics stages need pipeline state: left to the state list
+                }
+                ++package_compute;
+                const u64 hash = HashProgramStage(control, code);
+                if (!wanted(hash)) {
+                    return true;
+                }
+                auto program = std::make_shared<OwnedProgram>();
+                program->control.assign(control.begin(), control.end());
+                program->code.assign(code.begin(), code.end());
+                if (is_compute(*program)) {
+                    todo.push_back({hash, std::move(program)});
+                    report(false);
+                }
+                return true;
+            });
+            scan_complete = !stopped() && package_stages != 0;
+        } catch (const std::exception& e) {
+            summary = fmt::format("failed: {}", e.what());
+        }
+        report(true);
+        package_note = fmt::format(
+            "package read in {} ms{}: {} compute programs among {} stages; {}",
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - scan_start)
+                .count(),
+            scan_complete ? "" : " (not to its end)", package_compute, package_stages, summary);
+    }
+    // Largest first: the code size follows the driver's compile time closely enough, and the
+    // biggest programs are the longest stalls when they compile in play.
+    std::ranges::sort(todo, [](const Item& a, const Item& b) {
+        return a.program->code.size() != b.program->code.size()
+                   ? a.program->code.size() > b.program->code.size()
+                   : a.hash < b.hash;
+    });
+    // Its own pool, every hardware thread but two: nothing else runs before the first frame (the
+    // shared preload pool has half of them: ~11 programs/s, 7 minutes for Kirby's ~4700 on the
+    // first boot). Two threads are always left free (one on a 2-thread PC).
+    const size_t pool_threads = static_cast<size_t>(
+        (std::max<s64>)(1, static_cast<s64>(std::thread::hardware_concurrency()) - 2));
+    LOG_INFO(Render_Vulkan,
+             "[nvn] precompile: {} compute programs before the first frame on {} threads "
+             "(EDEN_NX2_NVN_PRECOMPILE=1): {} of the shader store, {} of the package only, {} done "
+             "by earlier starts ({}); {}",
+             todo.size(), pool_threads, from_store, todo.size() - from_store, done_before.size(),
+             precompile_log_path.empty() ? std::string{"no log"}
+                                         : precompile_log_path.filename().string(),
+             package_note);
+
+    const auto build = [this](u64 hash, const OwnedProgram& program) {
+        ComputeKey key;
+        key.try_switch_hash = TrySwitchesHash();
+        key.hash = hash;
+        ComputeRequest request;
+        request.program = StageProgram{hash, &program.control, &program.code};
+        std::shared_ptr<ComputePipeline> built;
+        t_last_create_ms = -1.0;
+        try {
+            built = CompileCompute(request, key, false, true);
+        } catch (...) {
+            ++stat_failures;
+        }
+        // On a precompile thread CompileCompute neither publishes the pipeline nor parks its
+        // stage: it goes here, and the driver's cache keeps what a dispatch then rebuilds cheaply.
+        return built ? t_last_create_ms : -1.0;
+    };
+
+    // The first programs (the largest) are built once more at the end: see the probe below.
+    struct Probe {
+        u64 hash{};
+        SharedProgram program;
+        double first_ms{-1.0};
+        double again_ms{-1.0};
+    };
+    constexpr size_t PROBES = 10;
+    constexpr size_t PROBE_MIN_PROGRAMS = 256;
+    std::vector<Probe> probes;
+    if (todo.size() >= PROBE_MIN_PROGRAMS) {
+        for (size_t i = 0; i < PROBES; ++i) {
+            probes.push_back({todo[i].hash, todo[i].program});
+        }
+    }
+    std::mutex state_mutex; // the log's batch, the probes' times, the wait
+    std::condition_variable state_cv;
+    std::vector<u64> batch;
+    u64 built_count = 0;
+    u64 failed_count = 0;
+    constexpr size_t LOG_BATCH = 64;
+    const auto flush = [&] { // under state_mutex
+        if (!batch.empty() && log_writable) {
+            log_writable = log_appender.Append(Disk::EncodePrecompileDone(batch));
+        }
+        batch.clear();
+    };
+    const size_t total = todo.size();
+    size_t left = total;
+    if (total != 0) {
+        preload_total += total;
+        // Shown on the loading screen (the embedder's splash): when no preload is reporting,
+        // this precompile reports itself.
+        const bool own_report =
+            options.load_progress != nullptr && !preload_reporting.exchange(true);
+        Common::ThreadWorker pool(pool_threads, "NvnPrecompile");
+        for (size_t index = 0; index < total; ++index) {
+            // The program's bytes belong to its job alone and go when it is done.
+            pool.QueueWork([&, index, hash = todo[index].hash,
+                            program = std::move(todo[index].program)]() mutable {
+                t_precompile_thread = true;
+                if (!stopped()) {
+                    const double create_ms = build(hash, *program);
+                    std::scoped_lock lock{state_mutex};
+                    ++(create_ms >= 0.0 ? built_count : failed_count);
+                    if (index < probes.size()) {
+                        probes[index].first_ms = create_ms;
+                    }
+                    // A program the translation refuses is done too: it fails the same way again.
+                    batch.push_back(hash);
+                    if (batch.size() >= LOG_BATCH) {
+                        flush();
+                    }
+                }
+                program.reset();
+                NotePreloadStep();
+                std::scoped_lock lock{state_mutex};
+                if (--left == 0) {
+                    state_cv.notify_all();
+                }
+            });
+        }
+        todo.clear();
+        {
+            // Every job runs (a closing emulator makes the queued ones return at once), so the
+            // state above outlives them.
+            std::unique_lock lock{state_mutex};
+            while (!state_cv.wait_for(lock, std::chrono::seconds(2), [&] { return left == 0; })) {
+                LOG_INFO(Render_Vulkan, "[nvn] precompile: {} / {} compute programs", total - left,
+                         total);
+            }
+            flush();
+        }
+        // Did the driver keep what it was handed? The first programs built are built again: a
+        // second build from the driver's cache takes milliseconds, one that takes as long as
+        // the first means the cache dropped it (too many programs for it) and the builds at
+        // first dispatch will stall as without a precompile.
+        if (!probes.empty() && !stopped()) {
+            size_t probes_left = probes.size();
+            for (Probe& probe : probes) {
+                pool.QueueWork([&, &probe = probe] {
+                    t_precompile_thread = true;
+                    const double again_ms = stopped() ? -1.0 : build(probe.hash, *probe.program);
+                    std::scoped_lock lock{state_mutex};
+                    probe.again_ms = again_ms;
+                    if (--probes_left == 0) {
+                        state_cv.notify_all();
+                    }
+                });
+            }
+            std::unique_lock lock{state_mutex};
+            state_cv.wait(lock, [&] { return probes_left == 0; });
+            double first_sum = 0.0;
+            double again_sum = 0.0;
+            double again_max = 0.0;
+            size_t measured = 0;
+            for (const Probe& probe : probes) {
+                LOG_INFO(Render_Vulkan,
+                         "[nvn] precompile probe: {:016x} ({} code bytes): driver create {:.1f} ms "
+                         "when first built, {:.1f} ms built again after all {} programs",
+                         probe.hash, probe.program->code.size(), probe.first_ms, probe.again_ms,
+                         total);
+                if (probe.first_ms >= 0.0 && probe.again_ms >= 0.0) {
+                    first_sum += probe.first_ms;
+                    again_sum += probe.again_ms;
+                    again_max = std::max(again_max, probe.again_ms);
+                    ++measured;
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] precompile probe: {} of the {} largest programs measured: driver create "
+                     "{:.0f} ms in all when first built, {:.0f} ms built again (longest {:.1f} ms)",
+                     measured, probes.size(), first_sum, again_sum, again_max);
+        }
+        if (own_report && preload_reporting.exchange(false)) {
+            options.load_progress->Report(VideoCore::LoadCallbackStage::Complete, 0, 0);
+        }
+    }
+    // Everything the package holds is with the driver: later starts do not read the package.
+    bool completed = false;
+    if (from_package && scan_complete && !stopped()) {
+        completed = true;
+        if (log_writable) {
+            log_writable = log_appender.Append(
+                Disk::EncodePrecompileComplete(done_before.size() + built_count + failed_count));
+        }
+    }
+    if (from_package && (completed || log.complete) && !stopped()) {
+        // No longer a first start: the creation-time compiles need no extra throughput, and the
+        // embedder's readiness report is that of a prepared title.
+        first_start = false;
+        VideoCore::PipelineReadiness::first_start = false;
+    }
+    const auto [commit_mib, commit_peak_mib] = ProcessCommitMiB();
+    LOG_INFO(Render_Vulkan,
+             "[nvn] precompile: {} compute programs in {} ms ({} built, {} not translatable{}){}; "
+             "process commit {} MiB, highest so far {} MiB",
+             total,
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - start)
+                 .count(),
+             built_count, failed_count,
+             built_count + failed_count == total ? "" : "; closed before the rest",
+             completed          ? "; the package is complete"
+             : !log_writable && !precompile_log_path.empty() ? "; not remembered (log not writable)"
+                                                             : "",
+             commit_mib, commit_peak_mib);
 }
 
 bool PipelineCache::Impl::MakeListRequest(const Disk::StateListGraphics& entry,

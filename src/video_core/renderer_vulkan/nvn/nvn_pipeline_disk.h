@@ -84,6 +84,9 @@ enum class RecordType : u32 {
     StoredStage = 18,
     // State list: a compute program seen created and not dispatched (see StateListUnused).
     StateComputeUnused = 19,
+    // Precompile log (`nvn_precompiled.k<key>.bin`, see PrecompileLog below).
+    PrecompileDone = 20,
+    PrecompileComplete = 21,
 };
 
 /// 128-bit content id of a translated shader: stage, program hash, hash of the runtime info /
@@ -409,6 +412,38 @@ struct UnusedCompute {
     u64 hash{};
     u32 sessions{};
 };
+// ------------------------------------------------------------------------------------------------
+// Precompile log (`nvn_precompiled.k<key>.bin`, one per translation key, local): the compute
+// programs the precompile (EDEN_NX2_NVN_PRECOMPILE=1) already handed to the driver, whose shader
+// cache keeps them. A later start does not translate and build them again, and a start that was
+// closed part way goes on where it stopped.
+//
+//   file   := "NVNPCOMP" u32 version u64 package_fingerprint u64 executable_hash
+//             u32 crc32(all before) record*
+//   record := the framed record of the pipeline cache file
+//   PrecompileDone payload     := u64 stage_hash[n]
+//   PrecompileComplete payload := u64 programs (every compute program of the package was done)
+//
+// The driver keeps its cache per executable, and the package's programs change with a game
+// update: a file written for another fingerprint or executable is started again.
+// ------------------------------------------------------------------------------------------------
+inline constexpr u32 PRECOMPILE_LOG_VERSION = 1;
+
+struct PrecompileLog {
+    std::vector<u64> done;
+    bool complete{};
+};
+
+[[nodiscard]] std::string PrecompileLogNameForKey(std::string_view key);
+[[nodiscard]] std::vector<u8> EncodePrecompileHeader(u64 package_fingerprint, u64 executable_hash);
+[[nodiscard]] std::vector<u8> EncodePrecompileDone(std::span<const u64> hashes);
+[[nodiscard]] std::vector<u8> EncodePrecompileComplete(u64 programs);
+/// Reads `path` (never throws). Loaded only when the header is of this version, fingerprint and
+/// executable; anything else is Missing or Rejected and the caller starts the file again.
+[[nodiscard]] SideFileResult LoadPrecompileLog(const std::filesystem::path& path,
+                                               u64 package_fingerprint, u64 executable_hash,
+                                               PrecompileLog& out);
+
 [[nodiscard]] std::vector<u8> EncodeUnusedSet(std::span<const UnusedCompute> entries);
 /// Reads version 2, or version 1 with every hash counted as one session. False (and `out` empty)
 /// when the file is missing or damaged.

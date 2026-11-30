@@ -448,6 +448,7 @@ void PipelineCache::Impl::NoteCompileTime(std::string_view kind, u64 hash,
     const double total_ms = std::chrono::duration_cast<Ms>(elapsed).count();
     const double translate_ms = std::chrono::duration_cast<Ms>(translate).count();
     const double create_ms = std::chrono::duration_cast<Ms>(create).count();
+    t_last_create_ms = create_ms;
     if (elapsed > SLOW) {
         LOG_WARNING(Render_Vulkan,
                     "[nvn] slow pipeline compile: {:.1f} ms (translate {:.1f}, create {:.1f}) "
@@ -568,6 +569,8 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         store_path = options.directory / "nvn_shader_store.bin";
         unused_path = options.directory / "nvn_compute_unused.bin";
         scan_path = options.directory / "nvn_package_scan.bin";
+        precompile_log_path =
+            options.directory / Disk::PrecompileLogNameForKey(disk_header.translation_key);
         if (const char* prepare = std::getenv("EDEN_NX2_NVN_PREPARE"); prepare != nullptr) {
             if (std::strcmp(prepare, "0") == 0) {
                 prepare_mode = PrepareMode::Off;
@@ -600,7 +603,10 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
                  list_path.filename().string(),
                  store_enabled ? "on" : "off (EDEN_NX2_NVN_SHADER_STORE=0)",
                  prepare_mode == PrepareMode::Off   ? "off (EDEN_NX2_NVN_PREPARE=0)"
-                 : prepare_mode == PrepareMode::All ? "on, every package stage (EDEN_NX2_NVN_PREPARE=all)"
+                 : prepare_mode == PrepareMode::All
+                     ? "on, every package stage (EDEN_NX2_NVN_PREPARE=all; with "
+                       "EDEN_NX2_NVN_PRECOMPILE=1 the package's compute programs are precompiled "
+                       "and only listed stages are stored)"
                                                     : "on",
                  unused_enabled ? "on" : "off (EDEN_NX2_NVN_COMPUTE_UNUSED=0)",
                  unused_compute.size());
@@ -881,6 +887,11 @@ LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nv
             LOG_INFO(Render_Vulkan, "[shaderkey] nvn stage_hash={:016x} native={:016x} stage={}",
                      program.hash, entry.program->native_key, nvn_stage);
         }
+    }
+    if (t_precompile_thread) {
+        // The precompile drops its pipelines at once (the driver's cache keeps them): its
+        // prepared programs are not kept either, or thousands of them stay for the session.
+        return entry;
     }
     std::scoped_lock lock{lowered_mutex};
     return lowered.emplace(program.hash, std::move(entry)).first->second;
@@ -2481,7 +2492,7 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
         record.local_memory_size = key.local_memory_size;
         record.shared_memory_size = key.shared_memory_size;
         record.compute_layout = translated.compute_layout;
-        if (at_creation) {
+        if (at_creation && !t_precompile_thread) {
             // Recorded at its first dispatch (NoteComputeUsed), never if the session does not
             // dispatch it: the next boot would rebuild a pipeline nothing used. Registered before
             // the pipeline is published, so a dispatch cannot miss it.
@@ -2494,7 +2505,7 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
         pipeline->from_list = true;
         pipeline->built_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     }
-    {
+    if (!t_precompile_thread) {
         std::scoped_lock lock{pipeline_mutex};
         auto& variants = compute[key];
         if (ShaderLog::Enabled()) {
@@ -2506,6 +2517,8 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
         }
         variants.push_back(pipeline);
     }
+    // (The precompile's pipelines are neither published nor parked for the disk records: its
+    // caller drops them, and the driver's cache is what keeps them.)
     failure.armed = false;
     if (from_list) {
         ++list_built;
