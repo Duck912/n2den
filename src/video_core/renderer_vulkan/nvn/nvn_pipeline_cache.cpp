@@ -571,12 +571,28 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
         scan_path = options.directory / "nvn_package_scan.bin";
         precompile_log_path =
             options.directory / Disk::PrecompileLogNameForKey(disk_header.translation_key);
+        // Kirby Air Riders: every compute program of its package is built before the first frame
+        // by default (EDEN_NX2_NVN_PREPARE=all + EDEN_NX2_NVN_PRECOMPILE=1); without it, first play
+        // stalls on thousands of compute compiles. Either switch still overrides this.
+        constexpr u64 KirbyAirRiders = 0x040077201BE50000ULL;
+        const bool full_prepare_title = options.title_id == KirbyAirRiders;
+        if (full_prepare_title) {
+            prepare_mode = PrepareMode::All;
+        }
         if (const char* prepare = std::getenv("EDEN_NX2_NVN_PREPARE"); prepare != nullptr) {
             if (std::strcmp(prepare, "0") == 0) {
                 prepare_mode = PrepareMode::Off;
             } else if (std::strcmp(prepare, "all") == 0) {
                 prepare_mode = PrepareMode::All;
+            } else {
+                prepare_mode = PrepareMode::Listed;
             }
+        }
+        if (const char* precompile = std::getenv("EDEN_NX2_NVN_PRECOMPILE");
+            precompile != nullptr && *precompile != '\0') {
+            precompile_enabled = precompile[0] == '1';
+        } else {
+            precompile_enabled = full_prepare_title;
         }
         const auto number = [](const char* name, u32 fallback) {
             const char* value = std::getenv(name);

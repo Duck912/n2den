@@ -619,15 +619,6 @@ void PipelineCache::Impl::RunNextBuild() {
 
 namespace {
 
-/// EDEN_NX2_NVN_PRECOMPILE=1 (see PrecompileCompute).
-bool PrecompileEnabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("EDEN_NX2_NVN_PRECOMPILE");
-        return v != nullptr && v[0] == '1';
-    }();
-    return enabled;
-}
-
 /// Hash of this process's executable path (the GPU driver keeps its shader cache per
 /// executable), or 0 when the path cannot be read.
 u64 ExecutableHash() {
@@ -812,7 +803,7 @@ void PipelineCache::Impl::PreparePackageStages() {
     }
     // With the precompile on, "all" hands the package's compute programs to the driver
     // (PrecompileCompute) instead of copying every stage of the package into the store.
-    const bool all = prepare_mode == PrepareMode::All && !PrecompileEnabled();
+    const bool all = prepare_mode == PrepareMode::All && !precompile_enabled;
     LOG_INFO(Render_Vulkan,
              "[nvn] prepare: {} of the {} stages the state list references are not in the shader "
              "store; reading them from the title's package{}",
@@ -1065,7 +1056,7 @@ void PipelineCache::Impl::LoadStateList(std::stop_token stop) {
              list_loaded_graphics.load(), list_loaded_compute.load(), duplicates, queued,
              store_index.size(), damaged, list_covered.load() - covered_before, waiting.size(),
              missing_stages.size(), can_build ? "" : " (no preload workers: nothing is built)");
-    if (!can_build || !PrecompileEnabled()) {
+    if (!can_build || !precompile_enabled) {
         return;
     }
     // The precompile takes minutes on a first start: it runs without the list's lock (the list is

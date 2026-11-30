@@ -886,6 +886,9 @@ struct PipelineCache::Impl {
     /// "all" = every stage found in the package, 0 = off.
     enum class PrepareMode { Off, Listed, All };
     PrepareMode prepare_mode{PrepareMode::Listed};
+    /// The first-boot precompile (PrecompileCompute): EDEN_NX2_NVN_PRECOMPILE=1/0, else on for
+    /// Kirby Air Riders, whose package is read with prepare_mode All.
+    bool precompile_enabled{};
     std::filesystem::path scan_path; ///< nvn_package_scan.bin: listed stages the package lacks
     std::filesystem::path precompile_log_path; ///< nvn_precompiled.k<key>.bin (Disk::PrecompileLog)
     std::filesystem::path list_path;
